@@ -2,10 +2,11 @@
 
 #import <QuartzCore/QuartzCore.h>
 #import <notify.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #define SL_LOG_PATH "/private/var/tmp/shortlookReborn.log"
-#define SL_TEST_NOTE "local.apelin.shortlook.test"
+#define SL_TEST_NOTE "com.moveon.shortlookreborn.test"
 #define SL_PREFS_NOTE APELIN_PACKAGE_ID "/changed"
 
 #pragma mark - log
@@ -75,6 +76,64 @@ static double SLPrefDouble(NSString *key, double fallback) {
     return result;
 }
 
+#pragma mark - screen state
+
+static id SLSharedInstance(NSString *className) {
+    Class cls = NSClassFromString(className);
+    if (!cls) {
+        return nil;
+    }
+    for (NSString *selectorName in @[@"sharedInstanceIfExists", @"sharedInstance"]) {
+        SEL selector = NSSelectorFromString(selectorName);
+        if (![cls respondsToSelector:selector]) {
+            continue;
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id instance = [cls performSelector:selector];
+#pragma clang diagnostic pop
+        if (instance) {
+            return instance;
+        }
+    }
+    return nil;
+}
+
+static BOOL SLReadBool(id target, NSString *selectorName, BOOL *found) {
+    SEL selector = NSSelectorFromString(selectorName);
+    if (!target || ![target respondsToSelector:selector]) {
+        return NO;
+    }
+    if (found) {
+        *found = YES;
+    }
+    return ((BOOL (*)(id, SEL))objc_msgSend)(target, selector);
+}
+
+// ShortLook answers a notification only while the phone is asleep, drawing over the
+// dark display instead of over whatever the user is doing: the backlight is off, or
+// the screen is up but still locked. An unlocked phone keeps the system's own banner.
+static BOOL SLScreenIsAsleep(void) {
+    BOOL backlightKnown = NO;
+    BOOL screenOn = SLReadBool(SLSharedInstance(@"SBBacklightController"), @"screenIsOn", &backlightKnown);
+    if (backlightKnown && !screenOn) {
+        SLLog(@"[state] backlight off, asleep");
+        return YES;
+    }
+    BOOL lockKnown = NO;
+    BOOL locked = SLReadBool(SLSharedInstance(@"SBLockScreenManager"), @"isUILocked", &lockKnown);
+    if (lockKnown) {
+        SLLog(@"[state] backlight=%d locked=%d", backlightKnown ? (int)screenOn : -1, (int)locked);
+        return locked;
+    }
+    if (backlightKnown) {
+        SLLog(@"[state] backlight=%d, lock state unknown", (int)screenOn);
+        return NO;
+    }
+    SLLog(@"[state] screen state unknown, presenting");
+    return YES;
+}
+
 #pragma mark - app metadata
 
 @interface UIImage (ShortLookIcons)
@@ -108,17 +167,48 @@ static NSString *SLAppNameForBundle(NSString *bundleID) {
     return name.length ? name : bundleID;
 }
 
+static NSMutableDictionary<NSString *, id> *SLIconCache(void) {
+    static NSMutableDictionary *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    return cache;
+}
+
+// The format number is undocumented, and a higher one does not mean a bigger icon:
+// the common formats hand back a 64pt image, which is thin for a 96pt card. Every
+// candidate format is asked once per bundle and the largest image wins.
 static UIImage *SLIconForBundle(NSString *bundleID) {
     if (bundleID.length == 0 || ![UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)]) {
         return nil;
     }
-    UIImage *icon = nil;
-    @try {
-        icon = [UIImage _applicationIconImageForBundleIdentifier:bundleID format:10 scale:3.0];
-    } @catch (__unused NSException *exception) {
-        icon = nil;
+
+    NSMutableDictionary *cache = SLIconCache();
+    id cached = cache[bundleID];
+    if (cached) {
+        return (cached == [NSNull null]) ? nil : cached;
     }
-    return icon;
+
+    UIImage *best = nil;
+    int bestFormat = -1;
+    for (int format = 0; format <= 12; format++) {
+        UIImage *icon = nil;
+        @try {
+            icon = [UIImage _applicationIconImageForBundleIdentifier:bundleID format:format scale:3.0];
+        } @catch (__unused NSException *exception) {
+            icon = nil;
+        }
+        if (icon.size.width < 1.0 || icon.size.height < 1.0) {
+            continue;
+        }
+        SLLog(@"[icon] format=%d %.0fx%.0f@%.0fx", format, icon.size.width, icon.size.height, icon.scale);
+        if (!best || icon.size.width > best.size.width + 0.5) {
+            best = icon;
+            bestFormat = format;
+        }
+    }
+    SLLog(@"[icon] %@ -> format %d %.0fpt", bundleID, bestFormat, best ? best.size.width : 0.0);
+    cache[bundleID] = best ? (id)best : (id)[NSNull null];
+    return best;
 }
 
 #pragma mark - icon view
@@ -194,15 +284,13 @@ static UIImage *SLIconForBundle(NSString *bundleID) {
 - (instancetype)initWithAppName:(nullable NSString *)appName
                           title:(nullable NSString *)title
                            body:(nullable NSString *)body
-                          image:(nullable UIImage *)image
-                            dim:(BOOL)dim;
+                          image:(nullable UIImage *)image;
 - (void)showAnimated;
 - (void)dismissAnimated;
 @end
 
 @implementation SLBannerView {
-    UIVisualEffectView *_backdrop;
-    UIView *_dimView;
+    UIView *_backdrop;
     UIView *_cardBox;
     UIVisualEffectView *_card;
     NSTimer *_timer;
@@ -229,22 +317,18 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
 - (instancetype)initWithAppName:(NSString *)appName
                           title:(NSString *)title
                            body:(NSString *)body
-                          image:(UIImage *)image
-                            dim:(BOOL)dim {
+                          image:(UIImage *)image {
     self = [super initWithFrame:CGRectZero];
     if (!self) {
         return nil;
     }
     self.backgroundColor = [UIColor clearColor];
 
-    _backdrop = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+    // The card is only shown while the phone sleeps, so its backdrop is the darkest
+    // black the OLED can draw: no blur, no dimming layer, whole pixels off.
+    _backdrop = [[UIView alloc] initWithFrame:CGRectZero];
+    _backdrop.backgroundColor = [UIColor blackColor];
     [self addSubview:_backdrop];
-
-    if (dim) {
-        _dimView = [[UIView alloc] initWithFrame:CGRectZero];
-        _dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30];
-        [_backdrop.contentView addSubview:_dimView];
-    }
 
     _cardBox = [[UIView alloc] initWithFrame:CGRectZero];
     _cardBox.translatesAutoresizingMaskIntoConstraints = NO;
@@ -354,7 +438,6 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
 - (void)layoutSubviews {
     [super layoutSubviews];
     _backdrop.frame = self.bounds;
-    _dimView.frame = _backdrop.contentView.bounds;
     _cardBox.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_cardBox.bounds cornerRadius:34.0].CGPath;
 }
 
@@ -443,7 +526,6 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     SLBannerView *_banner;
     BOOL _enabled;
     NSTimeInterval _delay;
-    BOOL _dim;
 }
 
 + (instancetype)shared {
@@ -460,7 +542,6 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     if (self) {
         _enabled = YES;
         _delay = 6.0;
-        _dim = YES;
         [self reloadSettings];
 
         __weak typeof(self) weakSelf = self;
@@ -469,8 +550,8 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
             (void)registrationToken;
             SLBannerPresenter *strongSelf = weakSelf;
             [strongSelf reloadSettings];
-            SLLog(@"[prefs] reloaded, enabled=%d delay=%.1f dim=%d",
-                  strongSelf->_enabled, strongSelf->_delay, strongSelf->_dim);
+            SLLog(@"[prefs] reloaded, enabled=%d delay=%.1f",
+                  strongSelf->_enabled, strongSelf->_delay);
         });
         int testToken = 0;
         notify_register_dispatch(SL_TEST_NOTE, &testToken, dispatch_get_main_queue(), ^(int registrationToken) {
@@ -478,6 +559,38 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
             SLLog(@"[prefs] test banner requested");
             [weakSelf presentTestBanner];
         });
+
+        // Debug aid (debug builds only): while this file exists, a sample banner is
+        // shown, so the card can be checked without a real notification. Touch
+        // /private/var/tmp/shortlookReborn.test and wait a few seconds.
+#if SL_DEBUG_TRIGGER
+        [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            NSFileManager *manager = [NSFileManager defaultManager];
+
+            // Bug checks: .test forces a card (layout), .gate goes through the same
+            // checks a real notification does (sleep state, enabled).
+            NSString *gate = @"/private/var/tmp/shortlookReborn.gate";
+            if ([manager fileExistsAtPath:gate]) {
+                [manager removeItemAtPath:gate error:NULL];
+                SLLog(@"[debug] gate check, screen asleep=%d", SLScreenIsAsleep());
+                [weakSelf presentWithBundleID:@"com.apple.MobileSMS"
+                                      appName:@"信息"
+                                        title:@"Alex"
+                                         body:@"今晚一起吃饭吗？我在楼下等你。"
+                                       forced:NO];
+                return;
+            }
+
+            NSString *trigger = @"/private/var/tmp/shortlookReborn.test";
+            if (![manager fileExistsAtPath:trigger]) {
+                return;
+            }
+            [manager removeItemAtPath:trigger error:NULL];
+            SLLog(@"[debug] trigger file found, showing a sample banner");
+            [weakSelf presentTestBanner];
+        }];
+#endif
     }
     return self;
 }
@@ -489,7 +602,6 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         delay = 2.0 + delay * 10.0;
     }
     _delay = MIN(30.0, MAX(1.0, delay));
-    _dim = SLPrefBool(@"dimBackground", YES);
 }
 
 - (BOOL)isEnabled {
@@ -518,6 +630,10 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
                      forced:(BOOL)forced {
     if (!forced && !_enabled) {
         SLLog(@"[banner] skipped, disabled");
+        return;
+    }
+    if (!forced && !SLScreenIsAsleep()) {
+        SLLog(@"[banner] skipped, screen in use");
         return;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -572,8 +688,7 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     SLBannerView *banner = [[SLBannerView alloc] initWithAppName:name
                                                           title:title
                                                            body:body
-                                                          image:icon
-                                                            dim:_dim];
+                                                          image:icon];
     banner.dismissDelay = _delay;
     banner.frame = _window.bounds;
     banner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;

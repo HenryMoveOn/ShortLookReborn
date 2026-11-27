@@ -10,7 +10,7 @@ set -eu
 : "${APELIN_PREFIX?}"
 : "${APELIN_CONFIGURATION:?}"
 
-PKG_ID="local.apelin.shortlook-reborn"
+PKG_ID="com.moveon.shortlookreborn"
 VERSION="0.1.0"
 PKG_NAME="ShortLook Reborn"
 PKG_AUTHOR="shortlookReborn-Ai"
@@ -43,11 +43,13 @@ fi
 
 if [ "$APELIN_CONFIGURATION" = "release" ]; then
   OPT="-O2"
+  OPTD=""
 else
   OPT="-O0 -g"
+  OPTD="-DSL_DEBUG_TRIGGER=1"
 fi
 
-DEFS="-DAPELIN_PACKAGE_ID=\"$PKG_ID\" -DAPELIN_VERSION=\"$VERSION\" -DAPELIN_BUILD_ID=\"$APELIN_BUILD_ID\""
+DEFS="-DAPELIN_PACKAGE_ID=\"$PKG_ID\" -DAPELIN_VERSION=\"$VERSION\" -DAPELIN_BUILD_ID=\"$APELIN_BUILD_ID\" $OPTD"
 COMMON="-fobjc-arc -fvisibility=hidden -Werror=unguarded-availability-new $BOOT_DEF $DEFS"
 
 echo "ShortLook Reborn: building for $APELIN_BOOTSTRAP ($APELIN_ARCHITECTURE), $APELIN_CONFIGURATION"

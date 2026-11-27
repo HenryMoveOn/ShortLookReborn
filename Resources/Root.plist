@@ -42,19 +42,17 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>背景变暗</string>
-			<key>key</key>
-			<string>dimBackground</string>
-			<key>default</key>
-			<true/>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>横幅只在设备处于熄屏或锁屏状态时出现：收到通知时，屏幕上显示应用图标、应用名、标题与正文的大卡片，背景为纯黑。解锁使用中收到通知则交回系统处理。修改后立即生效。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>收到通知时用一张大卡片替代系统横幅：应用图标、标题与正文居中显示；轻点任意位置或向上滑动即可关闭。修改后立即生效。</string>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>预览横幅</string>
+			<key>action</key>
+			<string>previewBanner:</string>
 		</dict>
 	</array>
 </dict>

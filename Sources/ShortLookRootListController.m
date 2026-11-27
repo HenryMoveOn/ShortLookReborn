@@ -23,6 +23,7 @@
 
 #define SL_PREFS_DOMAIN CFSTR(APELIN_PACKAGE_ID)
 #define SL_PREFS_NOTE APELIN_PACKAGE_ID "/changed"
+#define SL_TEST_NOTE APELIN_PACKAGE_ID ".test"
 
 @interface ShortLookRootListController : PSListController
 @end
@@ -72,6 +73,11 @@
     CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)stored, SL_PREFS_DOMAIN);
     CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
     notify_post(SL_PREFS_NOTE);
+}
+
+- (void)previewBanner:(id)sender {
+    (void)sender;
+    notify_post(SL_TEST_NOTE);
 }
 
 @end

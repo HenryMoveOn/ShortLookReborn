@@ -1,7 +1,7 @@
 // Posts a Darwin notification, used to exercise the ShortLook test banner:
 //   clang -arch arm64e -o /private/var/tmp/slnotify Tools/slnotify.c
 //   ldid -S /private/var/tmp/slnotify
-//   /private/var/tmp/slnotify local.apelin.shortlook.test
+//   /private/var/tmp/slnotify com.moveon.shortlookreborn.test
 #include <notify.h>
 #include <stdio.h>
 

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.apelin.shortlook-reborn.prefs</string>
+	<string>com.moveon.shortlookreborn.prefs</string>
 	<key>CFBundleExecutable</key>
 	<string>ShortLookPrefs</string>
 	<key>CFBundleName</key>

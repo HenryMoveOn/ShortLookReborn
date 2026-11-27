@@ -1,15 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+	PreferenceLoader's entry: the row Settings shows, and the bundle it opens
+	from /Library/PreferenceBundles/ShortLookPrefs.bundle. `bundle` is the bundle's
+	file name without .bundle, the way PreferenceLoader resolves it.
+-->
 <plist version="1.0">
 <dict>
 	<key>entry</key>
 	<dict>
 		<key>bundle</key>
-		<string>ShortLookPrefs.bundle</string>
+		<string>ShortLookPrefs</string>
 		<key>cell</key>
 		<string>PSLinkCell</string>
 		<key>detail</key>
 		<string>ShortLookRootListController</string>
+		<key>isController</key>
+		<true/>
+		<key>id</key>
+		<string>com.moveon.shortlookreborn</string>
 		<key>label</key>
 		<string>ShortLook Reborn</string>
 	</dict>
