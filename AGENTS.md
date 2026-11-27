@@ -19,6 +19,10 @@ iOS 17.1.1 / roothide 上的 ShortLook 风格通知横幅：设备熄屏/锁屏�
    - `touch /private/var/tmp/shortlookReborn.gate`：走真实判定（开关 + 熄屏/锁屏），
      解锁使用中会记 `[banner] skipped, screen in use`，熄屏时正常弹出。
    - `touch /private/var/tmp/shortlookReborn.test`：强制弹一张样例横幅，只看布局。
+   - `touch /private/var/tmp/shortlookReborn.wake`：先 `turnOnScreenFullyWithBacklightSource:1`
+     点亮屏幕，1.2 秒后走真实判定弹样例卡片，几秒后自动关闭并熄屏——一条命令跑完
+     「点亮→黑卡片→超时→熄屏」整圈，不用真发通知（屏幕会亮约 5 秒）。
+   - `touch /private/var/tmp/shortlookReborn.power`：只走熄屏路径，查背光是否真灭。
    注意 bootstrap shell 里真实根是 `/rootfs`，所以从 `shell_run` 写这些文件要用
    `/rootfs/private/var/tmp/…`，而 tweak 自己写的是 `/private/var/tmp/…`。
 6. 真实通知只能靠给手机发一条通知来验证。
@@ -35,6 +39,15 @@ iOS 17.1.1 / roothide 上的 ShortLook 风格通知横幅：设备熄屏/锁屏�
   挂在当前前台 `UIWindowScene`）+ `SLBannerView`（纯黑不透明背景、34pt 圆角厚材质卡片、
   96pt 图标、应用名/标题/正文，弹簧入场，自动消失或轻点/上滑关闭）。偏好从
   `CFPreferences` 读，并监听 `<包 id>/changed`。
+  - 关闭有两条路：轻点/上滑 → `teardownBannerByUser:YES`，只把卡片收掉、不碰背光，屏幕
+    停留在锁屏上；等到显示时长 → `teardownBannerByUser:NO`，若这张卡片来自熄屏
+    （`_presentedWhileAsleep`）就调 `SLPutDisplayToSleep()` 让屏幕回到熄灭。
+  - 熄屏走 `SBBacklightController` 的 `_startFadeOutAnimationFromLockSource:`（传 1，侧键源），
+    实测 1.2 秒内变成 `screenOn=0 backlightState=4`，SpringBoard 不动。**不要**直接调
+    `setBacklightState:source:` 传 0：实测抛异常把 SpringBoard 打进安全模式。
+    `SBScreenSleepCoordinator` 有 `sleepAndLockUIFromSource:`，但它没有 sharedInstance
+    （init 要一串参数），拿不到实例；`SBLockScreenManager _relockUIForButtonlikeSource:`
+    只锁屏不熄屏。
   - 只在“睡着”时显示：`SLReadDeviceState()` 一次读 `SBBacklightController.screenIsOn`、
     `SBLockScreenManager.isUILocked` 与 `isLockScreenVisible`、`SBLockStateAggregator.lockState`
     （`objc_msgSend` 调私有类），背光灭或任一信号显示锁屏即算睡着。真实通知会先把屏幕点亮，

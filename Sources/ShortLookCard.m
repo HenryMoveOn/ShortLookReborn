@@ -53,6 +53,53 @@ void SLLog(NSString *format, ...) {
     [lock unlock];
 }
 
+#if SL_DEBUG_TRIGGER
+/// Debug aid only: logs the methods of one SpringBoard class whose selector mentions any
+/// of the given words, so a private method can be found in the log without a disassembler.
+static void SLLogMethods(NSString *className, NSString *keywords) {
+    Class cls = NSClassFromString(className);
+    if (!cls) {
+        SLLog(@"[methods] %@ is not in this process", className);
+        return;
+    }
+    NSArray<NSString *> *words = [keywords componentsSeparatedByString:@" "];
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    unsigned int found = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        NSString *name = NSStringFromSelector(method_getName(methods[i]));
+        for (NSString *word in words) {
+            if (word.length > 0 && [name rangeOfString:word].location != NSNotFound) {
+                SLLog(@"[methods] %@ %@", className, name);
+                found++;
+                break;
+            }
+        }
+    }
+    free(methods);
+    SLLog(@"[methods] %@: %u of %u", className, found, count);
+}
+
+/// Debug aid only: logs a class's instance variable names, to see what a SpringBoard object
+/// keeps around (a coordinator, a window, a controller) that it exposes no getter for.
+static void SLLogIvars(NSString *className) {
+    Class cls = NSClassFromString(className);
+    if (!cls) {
+        SLLog(@"[ivars] %@ is not in this process", className);
+        return;
+    }
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList(cls, &count);
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *type = ivar_getTypeEncoding(ivars[i]);
+        SLLog(@"[ivars] %@ %s %s", className, name ? name : "?", type ? type : "?");
+    }
+    free(ivars);
+    SLLog(@"[ivars] %@: %u", className, count);
+}
+#endif
+
 #pragma mark - preferences
 
 static BOOL SLPrefBool(NSString *key, BOOL fallback) {
@@ -585,13 +632,6 @@ static id SLBacklightController(void) {
     return SLSharedInstance(@"SBBacklightController");
 }
 
-/// SBScreenBacklightState is SpringBoard's own enum and no header here spells it out, so
-/// "off" is taken from the value the running controller reports while the display is
-/// lit: the states run from one end to the other, 0 and 2 being its two ends.
-static long long SLBacklightOffState(long long litState) {
-    return litState == 0 ? 2 : 0;
-}
-
 static void SLKeepDisplayAwake(NSTimeInterval seconds) {
     id backlight = SLBacklightController();
     SEL selector = NSSelectorFromString(@"preventIdleSleepForNumberOfSeconds:");
@@ -604,13 +644,31 @@ static void SLKeepDisplayAwake(NSTimeInterval seconds) {
           SLReadUnsigned(backlight, @"backlightState", NULL));
 }
 
+/// Calls one of SpringBoard's private one-argument selectors, and turns a refusal into a
+/// log line: a selector this tweak guessed wrong must never take SpringBoard down.
+static BOOL SLCallWithArgument(id target, NSString *selectorName, long long argument) {
+    SEL selector = NSSelectorFromString(selectorName);
+    if (!target || ![target respondsToSelector:selector]) {
+        SLLog(@"[power] %@ is not there", selectorName);
+        return NO;
+    }
+    @try {
+        ((void (*)(id, SEL, long long))objc_msgSend)(target, selector, argument);
+        SLLog(@"[power] %@(%lld) accepted", selectorName, argument);
+        return YES;
+    } @catch (NSException *exception) {
+        SLLog(@"[power] %@(%lld) threw %@: %@", selectorName, argument,
+              exception.name, exception.reason);
+        return NO;
+    }
+}
+
+/// Puts the display out the way the side button does: the screen sleeps and the lock
+/// screen takes over. A raw call on SBBacklightController's setBacklightState... threw at
+/// the state and took SpringBoard into safe mode once, so the fade-out SpringBoard runs
+/// for itself from a lock source is asked first, and a raw state only after it.
 static void SLPutDisplayToSleep(void) {
     id backlight = SLBacklightController();
-    SEL selector = NSSelectorFromString(@"setBacklightState:source:");
-    if (!backlight || ![backlight respondsToSelector:selector]) {
-        SLLog(@"[power] no setBacklightState:source:, the display stays on");
-        return;
-    }
     BOOL known = NO;
     BOOL screenOn = SLReadBool(backlight, @"screenIsOn", &known);
     unsigned long long state = SLReadUnsigned(backlight, @"backlightState", NULL);
@@ -618,10 +676,14 @@ static void SLPutDisplayToSleep(void) {
         SLLog(@"[power] the display is already off (state=%llu)", state);
         return;
     }
-    long long off = SLBacklightOffState((long long)state);
-    SLLog(@"[power] display to sleep: state=%llu -> %lld", state, off);
-    ((void (*)(id, SEL, long long, long long))objc_msgSend)(backlight, selector, off, 1);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+    SLLog(@"[power] pressing the side button in software (backlightState=%llu)", state);
+
+    BOOL slept = SLCallWithArgument(backlight, @"_startFadeOutAnimationFromLockSource:", 1);
+    if (!slept) {
+        slept = SLCallWithArgument(backlight, @"setBacklightState:source:", 4);
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         id later = SLBacklightController();
         SLLog(@"[power] after the sleep request: screenOn=%d state=%llu",
@@ -760,6 +822,16 @@ static void SLPutDisplayToSleep(void) {
             (void)timer;
             NSFileManager *manager = [NSFileManager defaultManager];
 
+            // .power asks for the display to be slept the way the card's own timeout does,
+            // so that path can be checked without waiting for a real notification.
+            NSString *power = @"/private/var/tmp/shortlookReborn.power";
+            if ([manager fileExistsAtPath:power]) {
+                [manager removeItemAtPath:power error:NULL];
+                SLLog(@"[debug] power check requested");
+                SLPutDisplayToSleep();
+                return;
+            }
+
             // Bug checks: .test forces a card (layout), .gate goes through the same
             // checks a real notification does (sleep state, enabled).
             NSString *gate = @"/private/var/tmp/shortlookReborn.gate";
@@ -771,6 +843,26 @@ static void SLPutDisplayToSleep(void) {
                                         title:@"Alex"
                                          body:@"今晚一起吃饭吗？我在楼下等你。"
                                        forced:NO];
+                return;
+            }
+
+            // .wake lights the display the way a notification does, then shows the card
+            // through the same sleep checks a notification goes through, so the whole
+            // wake -> card -> sleep cycle runs without a notification sent to the phone.
+            NSString *wake = @"/private/var/tmp/shortlookReborn.wake";
+            if ([manager fileExistsAtPath:wake]) {
+                [manager removeItemAtPath:wake error:NULL];
+                SLLog(@"[debug] wake check requested");
+                SLCallWithArgument(SLBacklightController(), @"turnOnScreenFullyWithBacklightSource:", 1);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    SLBannerPresenter *strongSelf = weakSelf;
+                    [strongSelf presentWithBundleID:@"com.apple.MobileSMS"
+                                            appName:@"信息"
+                                              title:@"Alex"
+                                               body:@"今晚一起吃饭吗？我在楼下等你。"
+                                             forced:NO];
+                });
                 return;
             }
 
