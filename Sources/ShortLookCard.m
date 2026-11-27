@@ -110,28 +110,73 @@ static BOOL SLReadBool(id target, NSString *selectorName, BOOL *found) {
     return ((BOOL (*)(id, SEL))objc_msgSend)(target, selector);
 }
 
+static unsigned long long SLReadUnsigned(id target, NSString *selectorName, BOOL *found) {
+    SEL selector = NSSelectorFromString(selectorName);
+    if (!target || ![target respondsToSelector:selector]) {
+        return 0;
+    }
+    if (found) {
+        *found = YES;
+    }
+    return ((unsigned long long (*)(id, SEL))objc_msgSend)(target, selector);
+}
+
+// Everything SpringBoard will tell us about the display and the lock screen, sampled
+// together: no single one of these answers reliably on every iOS build, so the
+// decision is made from the whole picture.
+typedef struct {
+    BOOL backlightKnown;
+    BOOL screenOn;
+    BOOL lockKnown;
+    BOOL uiLocked;
+    BOOL visibleKnown;
+    BOOL lockVisible;
+    BOOL aggregateKnown;
+    unsigned long long aggregateLockState;
+} SLDeviceState;
+
+static SLDeviceState SLReadDeviceState(void) {
+    SLDeviceState state = {0};
+    id backlight = SLSharedInstance(@"SBBacklightController");
+    state.screenOn = SLReadBool(backlight, @"screenIsOn", &state.backlightKnown);
+    id lockManager = SLSharedInstance(@"SBLockScreenManager");
+    state.uiLocked = SLReadBool(lockManager, @"isUILocked", &state.lockKnown);
+    state.lockVisible = SLReadBool(lockManager, @"isLockScreenVisible", &state.visibleKnown);
+    id aggregator = SLSharedInstance(@"SBLockStateAggregator");
+    state.aggregateLockState = SLReadUnsigned(aggregator, @"lockState", &state.aggregateKnown);
+    return state;
+}
+
+static BOOL SLStateIsLocked(SLDeviceState state) {
+    if (state.lockKnown && state.uiLocked) {
+        return YES;
+    }
+    if (state.visibleKnown && state.lockVisible) {
+        return YES;
+    }
+    if (state.aggregateKnown && state.aggregateLockState != 0) {
+        return YES;
+    }
+    return NO;
+}
+
+static void SLLogDeviceState(NSString *tag, SLDeviceState state) {
+    SLLog(@"[state] %@ backlight=%d uiLocked=%d lockVisible=%d aggregate=%lld",
+          tag,
+          state.backlightKnown ? (int)state.screenOn : -1,
+          state.lockKnown ? (int)state.uiLocked : -1,
+          state.visibleKnown ? (int)state.lockVisible : -1,
+          state.aggregateKnown ? (long long)state.aggregateLockState : -1);
+}
+
 // ShortLook answers a notification only while the phone is asleep, drawing over the
 // dark display instead of over whatever the user is doing: the backlight is off, or
 // the screen is up but still locked. An unlocked phone keeps the system's own banner.
-static BOOL SLScreenIsAsleep(void) {
-    BOOL backlightKnown = NO;
-    BOOL screenOn = SLReadBool(SLSharedInstance(@"SBBacklightController"), @"screenIsOn", &backlightKnown);
-    if (backlightKnown && !screenOn) {
-        SLLog(@"[state] backlight off, asleep");
+static BOOL SLStateIsAsleep(SLDeviceState state) {
+    if (state.backlightKnown && !state.screenOn) {
         return YES;
     }
-    BOOL lockKnown = NO;
-    BOOL locked = SLReadBool(SLSharedInstance(@"SBLockScreenManager"), @"isUILocked", &lockKnown);
-    if (lockKnown) {
-        SLLog(@"[state] backlight=%d locked=%d", backlightKnown ? (int)screenOn : -1, (int)locked);
-        return locked;
-    }
-    if (backlightKnown) {
-        SLLog(@"[state] backlight=%d, lock state unknown", (int)screenOn);
-        return NO;
-    }
-    SLLog(@"[state] screen state unknown, presenting");
-    return YES;
+    return SLStateIsLocked(state);
 }
 
 #pragma mark - app metadata
@@ -526,6 +571,12 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     SLBannerView *_banner;
     BOOL _enabled;
     NSTimeInterval _delay;
+    // Sampled every second: a notification that arrives while the phone is asleep can
+    // wake the display before the banner is posted, so the state a moment earlier is
+    // the one that tells whether the phone was asleep.
+    BOOL _lastAsleep;
+    CFAbsoluteTime _lastSampleTime;
+    NSTimer *_stateTimer;
 }
 
 + (instancetype)shared {
@@ -543,6 +594,13 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         _enabled = YES;
         _delay = 6.0;
         [self reloadSettings];
+
+        _lastSampleTime = 0.0;
+        _stateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            _lastAsleep = SLStateIsAsleep(SLReadDeviceState());
+            _lastSampleTime = CFAbsoluteTimeGetCurrent();
+        }];
 
         __weak typeof(self) weakSelf = self;
         int token = 0;
@@ -573,7 +631,7 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
             NSString *gate = @"/private/var/tmp/shortlookReborn.gate";
             if ([manager fileExistsAtPath:gate]) {
                 [manager removeItemAtPath:gate error:NULL];
-                SLLog(@"[debug] gate check, screen asleep=%d", SLScreenIsAsleep());
+                SLLog(@"[debug] gate check requested");
                 [weakSelf presentWithBundleID:@"com.apple.MobileSMS"
                                       appName:@"信息"
                                         title:@"Alex"
@@ -632,9 +690,17 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         SLLog(@"[banner] skipped, disabled");
         return;
     }
-    if (!forced && !SLScreenIsAsleep()) {
-        SLLog(@"[banner] skipped, screen in use");
-        return;
+    if (!forced) {
+        SLDeviceState state = SLReadDeviceState();
+        BOOL asleepNow = SLStateIsAsleep(state);
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        CFAbsoluteTime age = _lastSampleTime > 0.0 ? now - _lastSampleTime : 999.0;
+        BOOL asleepRecently = _lastAsleep && age < 6.0;
+        SLLogDeviceState(asleepNow ? @"asleep now" : (asleepRecently ? @"awake now, asleep a moment ago" : @"awake"), state);
+        if (!asleepNow && !asleepRecently) {
+            SLLog(@"[banner] skipped, screen in use (sample age=%.1fs)", age);
+            return;
+        }
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         [self showBannerForBundle:bundleID appName:appName title:title body:body];

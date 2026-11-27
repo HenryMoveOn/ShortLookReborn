@@ -15,6 +15,8 @@
 		<string>PSLinkCell</string>
 		<key>detail</key>
 		<string>ShortLookRootListController</string>
+		<key>icon</key>
+		<string>icon.png</string>
 		<key>isController</key>
 		<true/>
 		<key>id</key>
