@@ -324,14 +324,14 @@ static UIImage *SLIconForBundle(NSString *bundleID) {
 #pragma mark - banner view
 
 @interface SLBannerView : UIView
-@property (nonatomic, copy, nullable) void (^onDismiss)(void);
+@property (nonatomic, copy, nullable) void (^onDismiss)(BOOL byUser);
 @property (nonatomic, assign) NSTimeInterval dismissDelay;
 - (instancetype)initWithAppName:(nullable NSString *)appName
                           title:(nullable NSString *)title
                            body:(nullable NSString *)body
                           image:(nullable UIImage *)image;
 - (void)showAnimated;
-- (void)dismissAnimated;
+- (void)dismissAnimatedByUser:(BOOL)byUser;
 @end
 
 @implementation SLBannerView {
@@ -499,12 +499,13 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     if (self.dismissDelay > 0.5) {
         __weak typeof(self) weakSelf = self;
         _timer = [NSTimer scheduledTimerWithTimeInterval:self.dismissDelay repeats:NO block:^(NSTimer *timer) {
-            [weakSelf dismissAnimated];
+            (void)timer;
+            [weakSelf dismissAnimatedByUser:NO];
         }];
     }
 }
 
-- (void)dismissAnimated {
+- (void)dismissAnimatedByUser:(BOOL)byUser {
     if (_dismissing) {
         return;
     }
@@ -512,18 +513,23 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     [_timer invalidate];
     _timer = nil;
     self.userInteractionEnabled = NO;
+    // A notification wakes the screen to show this card, so the card puts it back to
+    // sleep when it leaves on its own; a tap instead leaves the screen on, showing the
+    // lock screen the notification woke it for.
+    BOOL user = byUser;
     [UIView animateWithDuration:0.24 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
         self.alpha = 0.0;
         self->_cardBox.transform = CGAffineTransformMakeScale(0.94, 0.94);
     } completion:^(BOOL finished) {
+        (void)finished;
         if (self.onDismiss) {
-            self.onDismiss();
+            self.onDismiss(user);
         }
     }];
 }
 
 - (void)handleTap:(__unused UITapGestureRecognizer *)recognizer {
-    [self dismissAnimated];
+    [self dismissAnimatedByUser:YES];
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)recognizer {
@@ -536,7 +542,7 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
                recognizer.state == UIGestureRecognizerStateCancelled) {
         CGPoint velocity = [recognizer velocityInView:self];
         if (translation.y < -70.0 || velocity.y < -600.0) {
-            [self dismissAnimated];
+            [self dismissAnimatedByUser:YES];
         } else {
             [UIView animateWithDuration:0.32 delay:0.0 usingSpringWithDamping:0.8 initialSpringVelocity:0.0 options:0 animations:^{
                 self->_cardBox.transform = CGAffineTransformIdentity;
@@ -547,6 +553,13 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
 }
 
 @end
+
+#pragma mark - power
+
+// The display lit up for the notification goes back to sleep on its own once the card
+// is gone; poking SBBacklightController's private selectors from here only added a way
+// to disturb SpringBoard's power state.
+
 
 #pragma mark - overlay window
 
@@ -564,6 +577,8 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
                       title:(nullable NSString *)title
                        body:(nullable NSString *)body
                      forced:(BOOL)forced;
+- (void)teardownBannerByUser:(BOOL)byUser;
+- (void)hideBannerForScreenOff;
 @end
 
 @implementation SLBannerPresenter {
@@ -620,6 +635,10 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
                 // banner is posted, is taken as sleep for a short while.
                 _blanked = NO;
                 _wokeTime = now;
+            }
+            if (!state.screenOn) {
+                // Somebody put the phone to sleep while the card was up.
+                [self hideBannerForScreenOff];
             }
             SLLog(@"[state] blankedScreen=%llu asleep=%d screenOn=%d", value, (int)asleep, state.screenOn);
         });
@@ -807,8 +826,8 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     banner.dismissDelay = _delay;
     banner.frame = _window.bounds;
     banner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    banner.onDismiss = ^{
-        [weakSelf teardownBanner];
+    banner.onDismiss = ^(BOOL byUser) {
+        [weakSelf teardownBannerByUser:byUser];
     };
     [_window addSubview:banner];
     _banner = banner;
@@ -820,11 +839,22 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
           (int)icon.size.width, (int)icon.size.height, _delay);
 }
 
-- (void)teardownBanner {
+- (void)teardownBannerByUser:(BOOL)byUser {
     [_banner removeFromSuperview];
     _banner = nil;
     _window.hidden = YES;
-    SLLog(@"[banner] dismissed");
+    SLLog(@"[banner] dismissed (byUser=%d)", byUser);
+}
+
+/// The display went off underneath the card: drop it without touching the backlight.
+- (void)hideBannerForScreenOff {
+    if (!_banner) {
+        return;
+    }
+    [_banner removeFromSuperview];
+    _banner = nil;
+    _window.hidden = YES;
+    SLLog(@"[banner] removed, the screen went off");
 }
 
 @end

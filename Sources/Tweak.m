@@ -26,20 +26,44 @@ static SLHookMessageExFunction SLHookMessageExPointer(void) {
 #pragma mark - hook bookkeeping
 
 typedef struct {
+    Class cls;
     SEL selector;
     IMP original;
 } SLHookEntry;
 
-static SLHookEntry gHooks[8];
+static SLHookEntry gHooks[96];
 static int gHookCount;
 
-static IMP SLOriginalIMP(SEL selector) {
-    for (int index = 0; index < gHookCount; index++) {
-        if (gHooks[index].selector == selector) {
-            return gHooks[index].original;
+// Nested delivery calls are legitimate; a hook that hands itself back as "original" is
+// not. The depth cap turns a runaway recursion into one skipped call instead of the
+// stack overflow that took SpringBoard down in a loop.
+#define SL_HOOK_DEPTH_LIMIT 8
+static _Thread_local int gHookDepth;
+
+static void SLHook1(id self, SEL selector, id arg1);
+static void SLHook2(id self, SEL selector, id arg1, id arg2);
+static void SLHook3(id self, SEL selector, id arg1, id arg2, id arg3);
+static void SLHook4(id self, SEL selector, id arg1, id arg2, id arg3, id arg4);
+
+// A hook is always installed on the class that really implements the selector, so the
+// table holds exactly one entry per (class, selector). The original is looked up on the
+// class the message was sent to and its superclasses, most derived first; there is no
+// lookup by selector alone, which used to hand back an IMP belonging to another class.
+static IMP SLOriginalIMP(id self, SEL selector) {
+    Class cursor = self ? object_getClass(self) : Nil;
+    for (; cursor; cursor = class_getSuperclass(cursor)) {
+        for (int index = 0; index < gHookCount; index++) {
+            if (gHooks[index].selector == selector && gHooks[index].cls == cursor) {
+                return gHooks[index].original;
+            }
         }
     }
     return NULL;
+}
+
+static BOOL SLIMPIsOneOfOurHooks(IMP imp) {
+    return imp == (IMP)SLHook1 || imp == (IMP)SLHook2 ||
+           imp == (IMP)SLHook3 || imp == (IMP)SLHook4;
 }
 
 #pragma mark - notification request reading
@@ -124,9 +148,10 @@ static void SLPresentForRequest(id request) {
 
 static void SLHandleHookCall(id self, SEL selector, int count, id __unsafe_unretained *arguments) {
     static int callCount;
-    if (callCount < 40) {
+    if (callCount < 150) {
         callCount++;
-        SLLog(@"[hook] call %@ argc=%d", NSStringFromSelector(selector), count);
+        SLLog(@"[hook] call %@ %@ argc=%d", NSStringFromClass(object_getClass(self)),
+              NSStringFromSelector(selector), count);
     }
     (void)self;
     for (int index = 0; index < count; index++) {
@@ -141,37 +166,81 @@ static void SLHandleHookCall(id self, SEL selector, int count, id __unsafe_unret
 }
 
 static void SLHook1(id self, SEL selector, id arg1) {
-    IMP original = SLOriginalIMP(selector);
+    if (gHookDepth >= SL_HOOK_DEPTH_LIMIT) {
+        SLLog(@"[hook] depth limit at %@", NSStringFromSelector(selector));
+        return;
+    }
     id __unsafe_unretained arguments[1] = {arg1};
-    if (original) {
-        ((void (*)(id, SEL, id))original)(self, selector, arg1);
+    IMP original = SLOriginalIMP(self, selector);
+    gHookDepth++;
+    @try {
+        if (original && !SLIMPIsOneOfOurHooks(original)) {
+            ((void (*)(id, SEL, id))original)(self, selector, arg1);
+        } else {
+            SLLog(@"[hook] no original for %@", NSStringFromSelector(selector));
+        }
+    } @finally {
+        gHookDepth--;
     }
     SLHandleHookCall(self, selector, 1, arguments);
 }
 
 static void SLHook2(id self, SEL selector, id arg1, id arg2) {
-    IMP original = SLOriginalIMP(selector);
+    if (gHookDepth >= SL_HOOK_DEPTH_LIMIT) {
+        SLLog(@"[hook] depth limit at %@", NSStringFromSelector(selector));
+        return;
+    }
     id __unsafe_unretained arguments[2] = {arg1, arg2};
-    if (original) {
-        ((void (*)(id, SEL, id, id))original)(self, selector, arg1, arg2);
+    IMP original = SLOriginalIMP(self, selector);
+    gHookDepth++;
+    @try {
+        if (original && !SLIMPIsOneOfOurHooks(original)) {
+            ((void (*)(id, SEL, id, id))original)(self, selector, arg1, arg2);
+        } else {
+            SLLog(@"[hook] no original for %@", NSStringFromSelector(selector));
+        }
+    } @finally {
+        gHookDepth--;
     }
     SLHandleHookCall(self, selector, 2, arguments);
 }
 
 static void SLHook3(id self, SEL selector, id arg1, id arg2, id arg3) {
-    IMP original = SLOriginalIMP(selector);
+    if (gHookDepth >= SL_HOOK_DEPTH_LIMIT) {
+        SLLog(@"[hook] depth limit at %@", NSStringFromSelector(selector));
+        return;
+    }
     id __unsafe_unretained arguments[3] = {arg1, arg2, arg3};
-    if (original) {
-        ((void (*)(id, SEL, id, id, id))original)(self, selector, arg1, arg2, arg3);
+    IMP original = SLOriginalIMP(self, selector);
+    gHookDepth++;
+    @try {
+        if (original && !SLIMPIsOneOfOurHooks(original)) {
+            ((void (*)(id, SEL, id, id, id))original)(self, selector, arg1, arg2, arg3);
+        } else {
+            SLLog(@"[hook] no original for %@", NSStringFromSelector(selector));
+        }
+    } @finally {
+        gHookDepth--;
     }
     SLHandleHookCall(self, selector, 3, arguments);
 }
 
 static void SLHook4(id self, SEL selector, id arg1, id arg2, id arg3, id arg4) {
-    IMP original = SLOriginalIMP(selector);
+    if (gHookDepth >= SL_HOOK_DEPTH_LIMIT) {
+        SLLog(@"[hook] depth limit at %@", NSStringFromSelector(selector));
+        return;
+    }
     id __unsafe_unretained arguments[4] = {arg1, arg2, arg3, arg4};
-    if (original) {
-        ((void (*)(id, SEL, id, id, id, id))original)(self, selector, arg1, arg2, arg3, arg4);
+    IMP original = SLOriginalIMP(self, selector);
+    gHookDepth++;
+    @try {
+        if (original && !SLIMPIsOneOfOurHooks(original)) {
+            ((void (*)(id, SEL, id, id, id, id))original)(self, selector, arg1, arg2, arg3, arg4);
+        } else {
+            SLLog(@"[hook] no original for %@", NSStringFromSelector(selector));
+        }
+    } @finally {
+        gHookDepth--;
     }
     SLHandleHookCall(self, selector, 4, arguments);
 }
@@ -188,23 +257,17 @@ static IMP SLHookFunctionForArgumentCount(int count) {
 
 #pragma mark - discovery
 
+// Only the two selectors that are known to carry a notification request on the lock
+// screen. Hooking by verb ("insert", "clear", "remove") was what let a preload helper
+// get the trampoline installed twice on one inheritance chain.
 static BOOL SLSelectorLooksPresentational(NSString *selectorName) {
-    if (![selectorName containsString:@"otification"]) {
-        return NO;
-    }
-    if (!([selectorName hasPrefix:@"post"] || [selectorName hasPrefix:@"present"] ||
-          [selectorName hasPrefix:@"coalesce"] || [selectorName hasPrefix:@"add"])) {
-        return NO;
-    }
-    NSArray<NSString *> *rejected = @[@"canReceive", @"withdraw", @"remove", @"modify", @"destination",
-                                      @"destinations", @"suppress", @"observe", @"register", @"will",
-                                      @"did", @"_"];
-    for (NSString *fragment in rejected) {
-        if ([selectorName containsString:fragment]) {
-            return NO;
-        }
-    }
-    return YES;
+    static NSSet<NSString *> *wanted;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        wanted = [NSSet setWithArray:@[@"postNotificationRequest:",
+                                       @"presentModalBannerAndExpandForNotificationRequest:"]];
+    });
+    return [wanted containsObject:selectorName];
 }
 
 /// Number of trailing object arguments, or -1 when the method is not a void method
@@ -232,6 +295,39 @@ static int SLObjectArgumentCount(Method method) {
         }
     }
     return (int)(total - 2);
+}
+
+// The class that really implements the selector, which is the one to hook: hooking a
+// subclass that merely inherits it makes MSHookMessageEx hand back the superclass's
+// (already hooked) IMP as "original", and that IMP is our own trampoline.
+static Class SLImplementingClass(Class target, SEL selector) {
+    for (Class cursor = target; cursor; cursor = class_getSuperclass(cursor)) {
+        unsigned int count = 0;
+        Method *methods = class_copyMethodList(cursor, &count);
+        BOOL found = NO;
+        for (unsigned int index = 0; methods && index < count; index++) {
+            if (method_getName(methods[index]) == selector) {
+                found = YES;
+                break;
+            }
+        }
+        if (methods) {
+            free(methods);
+        }
+        if (found) {
+            return cursor;
+        }
+    }
+    return Nil;
+}
+
+static BOOL SLSelectorHooked(Class cls, SEL selector) {
+    for (int index = 0; index < gHookCount; index++) {
+        if (gHooks[index].cls == cls && gHooks[index].selector == selector) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static void SLInstallHooks(void) {
@@ -275,13 +371,19 @@ static void SLInstallHooks(void) {
     }
     SLLog(@"[hook] candidates: %@", summary);
 
+    SLHookMessageExFunction hookMessageEx = SLHookMessageExPointer();
+    if (!hookMessageEx) {
+        SLLog(@"[hook] MSHookMessageEx unavailable");
+        return;
+    }
+
     for (NSArray *candidate in candidates) {
         Class target = NSClassFromString(candidate[1]);
         if (!target) {
             continue;
         }
 
-        NSMutableArray<NSArray *> *matches = [NSMutableArray array];
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
         Class cursor = target;
         for (int depth = 0; cursor && depth < 4; depth++) {
             unsigned int methodCount = 0;
@@ -291,62 +393,69 @@ static void SLInstallHooks(void) {
                 if (!SLSelectorLooksPresentational(selectorName)) {
                     continue;
                 }
-                int argumentCount = SLObjectArgumentCount(methods[index]);
-                if (argumentCount < 1) {
-                    SLLog(@"[hook] skipped %@ (%d)", selectorName, argumentCount);
-                    continue;
+                if (![names containsObject:selectorName]) {
+                    [names addObject:selectorName];
                 }
-                [matches addObject:@[@(argumentCount), selectorName]];
             }
             if (methods) {
                 free(methods);
             }
             cursor = class_getSuperclass(cursor);
         }
-        if (matches.count == 0) {
+        if (names.count == 0) {
             continue;
         }
-        [matches sortUsingComparator:^NSComparisonResult(NSArray *left, NSArray *right) {
-            NSString *leftName = left[1];
-            NSString *rightName = right[1];
-            BOOL leftExact = [leftName isEqualToString:@"postNotificationRequest:"];
-            BOOL rightExact = [rightName isEqualToString:@"postNotificationRequest:"];
+        [names sortUsingComparator:^NSComparisonResult(NSString *left, NSString *right) {
+            BOOL leftExact = [left isEqualToString:@"postNotificationRequest:"];
+            BOOL rightExact = [right isEqualToString:@"postNotificationRequest:"];
             if (leftExact != rightExact) {
                 return leftExact ? NSOrderedAscending : NSOrderedDescending;
             }
-            return [leftName compare:rightName];
+            return [left compare:right];
         }];
 
         int hooked = 0;
-        for (NSArray *match in matches) {
-            if (hooked >= 3) {
-                break;
+        for (NSString *selectorName in names) {
+            SEL selector = NSSelectorFromString(selectorName);
+            Class owner = SLImplementingClass(target, selector);
+            if (!owner) {
+                continue;
             }
-            int argumentCount = [match[0] intValue];
-            NSString *selectorName = match[1];
+            if (SLSelectorHooked(owner, selector)) {
+                continue;
+            }
+            Method method = class_getInstanceMethod(owner, selector);
+            int argumentCount = SLObjectArgumentCount(method);
+            if (argumentCount < 1) {
+                SLLog(@"[hook] skipped %@ on %@ (%d)", selectorName, NSStringFromClass(owner),
+                      argumentCount);
+                continue;
+            }
             IMP hookFunction = SLHookFunctionForArgumentCount(argumentCount);
             if (!hookFunction) {
                 continue;
             }
-            SEL selector = NSSelectorFromString(selectorName);
-            SLHookMessageExFunction hookMessageEx = SLHookMessageExPointer();
-            if (!hookMessageEx) {
-                SLLog(@"[hook] MSHookMessageEx unavailable");
-                return;
-            }
             IMP original = NULL;
-            hookMessageEx(target, selector, hookFunction, &original);
-            if (!original) {
-                SLLog(@"[hook] failed to hook %@", selectorName);
+            hookMessageEx(owner, selector, hookFunction, &original);
+            if (!original || SLIMPIsOneOfOurHooks(original)) {
+                SLLog(@"[hook] refused %@ on %@ (original=%p)", selectorName,
+                      NSStringFromClass(owner), original);
+                if (original) {
+                    class_replaceMethod(owner, selector, original, method_getTypeEncoding(method));
+                }
                 continue;
             }
-            if (gHookCount < 8) {
-                gHooks[gHookCount].selector = selector;
-                gHooks[gHookCount].original = original;
-                gHookCount++;
+            if (gHookCount >= 96) {
+                SLLog(@"[hook] table full");
+                break;
             }
+            gHooks[gHookCount].cls = owner;
+            gHooks[gHookCount].selector = selector;
+            gHooks[gHookCount].original = original;
+            gHookCount++;
             hooked++;
-            SLLog(@"[hook] hooked %@ %@ argc=%d", candidate[1], selectorName, argumentCount);
+            SLLog(@"[hook] hooked %@ %@ argc=%d", NSStringFromClass(owner), selectorName,
+                  argumentCount);
         }
         if (hooked > 0) {
             return;

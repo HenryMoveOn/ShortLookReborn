@@ -19,6 +19,14 @@
 - (void)setPreferenceValue:(id)value specifier:(id)specifier;
 @end
 
+// PSListController implements the table delegate itself; the declaration only lets the
+// subclass hand the callback back to it.
+@interface PSListController (SLDisplayForwarding)
+- (void)tableView:(UITableView *)tableView
+    willDisplayCell:(UITableViewCell *)cell
+forRowAtIndexPath:(NSIndexPath *)indexPath;
+@end
+
 @interface PSSpecifier : NSObject
 - (id)propertyForKey:(NSString *)key;
 - (void)setProperty:(id)value forKey:(NSString *)key;
@@ -64,6 +72,8 @@ static void SLPrefsLog(NSString *format, ...) {
 
 @implementation ShortLookRootListController {
     NSArray *_loadedSpecifiers;
+    __weak UITableViewCell *_delayCell;
+    __weak UIButton *_delayValueButton;
 }
 
 - (NSArray *)specifiers {
@@ -137,6 +147,137 @@ static void SLPrefsLog(NSString *format, ...) {
     CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
     notify_post(SL_PREFS_NOTE);
     SLPrefsLog(@"set %@ = %@", key, stored);
+    if ([key isEqualToString:@"dismissDelay"]) {
+        [self refreshDelayValue];
+    }
+}
+
+#pragma mark - delay slider
+
+static const double kSLDelayMin = 2.0;
+static const double kSLDelayMax = 12.0;
+
+- (double)delayValue {
+    double value = 6.0;
+    CFPropertyListRef stored = CFPreferencesCopyAppValue(CFSTR("dismissDelay"), SL_PREFS_DOMAIN);
+    if (stored) {
+        if (CFGetTypeID(stored) == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)stored, kCFNumberDoubleType, &value);
+        }
+        CFRelease(stored);
+    }
+    if (value > 0.0 && value <= 1.0) {
+        value = kSLDelayMin + value * (kSLDelayMax - kSLDelayMin);
+    }
+    if (value < kSLDelayMin) {
+        value = kSLDelayMin;
+    }
+    if (value > kSLDelayMax) {
+        value = kSLDelayMax;
+    }
+    return value;
+}
+
+- (void)refreshDelayValue {
+    UITableViewCell *cell = _delayCell;
+    if (!cell) {
+        return;
+    }
+    UIButton *button = (UIButton *)cell.accessoryView;
+    if (![button isKindOfClass:[UIButton class]]) {
+        return;
+    }
+    _delayValueButton = button;
+    [button setTitle:[NSString stringWithFormat:@"%.0f 秒", [self delayValue]]
+            forState:UIControlStateNormal];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshDelayValue];
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell
+forRowAtIndexPath:(NSIndexPath *)indexPath {
+    static SEL displaySelector = NULL;
+    if (!displaySelector) {
+        displaySelector = NSSelectorFromString(@"tableView:willDisplayCell:forRowAtIndexPath:");
+    }
+    if ([PSListController instancesRespondToSelector:displaySelector]) {
+        [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath];
+    }
+    if (![NSStringFromClass([cell class]) containsString:@"Slider"]) {
+        return;
+    }
+    _delayCell = cell;
+    UIButton *button = (UIButton *)cell.accessoryView;
+    if (![button isKindOfClass:[UIButton class]]) {
+        button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:15.0
+                                                                weight:UIFontWeightSemibold];
+        [button setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
+        [button addTarget:self
+                   action:@selector(editDelayValue:)
+         forControlEvents:UIControlEventTouchUpInside];
+        UILongPressGestureRecognizer *press =
+            [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(editDelayValue:)];
+        press.minimumPressDuration = 0.35;
+        [button addGestureRecognizer:press];
+        cell.accessoryView = button;
+    }
+    _delayValueButton = button;
+    [self refreshDelayValue];
+}
+
+- (void)editDelayValue:(id)sender {
+    (void)sender;
+    double current = [self delayValue];
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"停留时间"
+                                            message:@"横幅停留多少秒后自动消失（2–12 秒）"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.keyboardType = UIKeyboardTypeNumberPad;
+        textField.textAlignment = NSTextAlignmentCenter;
+        textField.text = [NSString stringWithFormat:@"%.0f", current];
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        (void)action;
+        double typed = alert.textFields.firstObject.text.doubleValue;
+        if (typed < kSLDelayMin) {
+            typed = kSLDelayMin;
+        }
+        if (typed > kSLDelayMax) {
+            typed = kSLDelayMax;
+        }
+        [weakSelf applyDelayValue:typed];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)applyDelayValue:(double)value {
+    CFPreferencesSetAppValue(CFSTR("dismissDelay"),
+                             (__bridge CFPropertyListRef)@(value),
+                             SL_PREFS_DOMAIN);
+    CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
+    notify_post(SL_PREFS_NOTE);
+    SLPrefsLog(@"dismissDelay typed as %.0f", value);
+    UITableViewCell *cell = _delayCell;
+    if (cell) {
+        @try {
+            [cell setValue:@(value) forKey:@"value"];
+        } @catch (NSException *exception) {
+            SLPrefsLog(@"slider value update failed: %@", exception.reason);
+        }
+    }
+    [self refreshDelayValue];
 }
 
 - (void)previewBanner:(id)sender {
