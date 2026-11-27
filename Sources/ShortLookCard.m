@@ -663,6 +663,15 @@ static BOOL SLCallWithArgument(id target, NSString *selectorName, long long argu
     }
 }
 
+/// When this tweak last asked the display to sleep. A relight that follows within a second
+/// or so is SpringBoard drawing a frame while its own fade finishes; anything later is a
+/// wake someone asked for by hand, and this tweak must not press the side button at it.
+static CFAbsoluteTime gLastSleepRequest = 0.0;
+
+static CFAbsoluteTime SLLastSleepRequest(void) {
+    return gLastSleepRequest;
+}
+
 /// Puts the display out the way the side button does: the screen sleeps and the lock
 /// screen takes over. A raw call on SBBacklightController's setBacklightState... threw at
 /// the state and took SpringBoard into safe mode once, so the fade-out SpringBoard runs
@@ -677,6 +686,7 @@ static void SLPutDisplayToSleep(void) {
         return;
     }
     SLLog(@"[power] pressing the side button in software (backlightState=%llu)", state);
+    gLastSleepRequest = CFAbsoluteTimeGetCurrent();
 
     BOOL slept = SLCallWithArgument(backlight, @"_startFadeOutAnimationFromLockSource:", 1);
     if (!slept) {
@@ -711,6 +721,12 @@ static void SLPutDisplayToSleep(void) {
                      forced:(BOOL)forced;
 - (void)teardownBannerByUser:(BOOL)byUser;
 - (void)hideBannerForScreenOff;
+- (void)beginSleepUnderCard;
+- (void)guardDarkAfterCard:(SLDeviceState)state;
+- (void)startDarkGuard;
+- (void)raiseDarkCurtain;
+- (void)lowerDarkCurtain;
+- (void)endDarkGuard:(SLDeviceState)state;
 @end
 
 @implementation SLBannerPresenter {
@@ -730,6 +746,23 @@ static void SLPutDisplayToSleep(void) {
     // The card on screen was asked for by a notification that arrived while the phone
     // slept, so the display belongs to the dark state until the card is dismissed.
     BOOL _presentedWhileAsleep;
+    // The card timed out and the display was asked to sleep: the card stays up, still
+    // black, until the dark has held for a moment, and a relight in that window is put
+    // to sleep again while the card still covers whatever SpringBoard put on screen.
+    BOOL _sleepingUnderCard;
+    CFAbsoluteTime _sleepingSince;
+    CFAbsoluteTime _darkSince;
+    int _relights;
+    // The card hands the display back to the dark, and SpringBoard has been seen to light
+    // it once more a few seconds after that: the stretch right after the card leaves is
+    // watched, and a display that comes back up on a locked screen is slept again.
+    CFAbsoluteTime _guardSince;
+    CFAbsoluteTime _guardUntil;
+    int _guardRelights;
+    // A black sheet laid over the lock screen while the display is handed back to the
+    // dark: SpringBoard relights the screen a moment later, and the frame it draws then
+    // is this, not the lock screen.
+    UIView *_curtain;
     NSTimer *_stateTimer;
 }
 
@@ -776,6 +809,7 @@ static void SLPutDisplayToSleep(void) {
                 // Somebody put the phone to sleep while the card was up.
                 [self hideBannerForScreenOff];
             }
+            [self followSleepUnderCard:state];
             SLLog(@"[state] blankedScreen=%llu asleep=%d screenOn=%d", value, (int)asleep, state.screenOn);
         });
         int lockToken = 0;
@@ -793,9 +827,12 @@ static void SLPutDisplayToSleep(void) {
 
         _stateTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
             (void)timer;
-            if (SLStateIsAsleep(SLReadDeviceState())) {
+            SLDeviceState state = SLReadDeviceState();
+            if (SLStateIsAsleep(state)) {
                 _lastAsleepTime = CFAbsoluteTimeGetCurrent();
             }
+            [self followSleepUnderCard:state];
+            [self guardDarkAfterCard:state];
         }];
 
         __weak typeof(self) weakSelf = self;
@@ -939,6 +976,7 @@ static void SLPutDisplayToSleep(void) {
         fromSleep = YES;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_sleepingUnderCard = NO;
         self->_presentedWhileAsleep = fromSleep;
         [self showBannerForBundle:bundleID appName:appName title:title body:body];
     });
@@ -1035,6 +1073,9 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
         SLLog(@"[banner] no window scene");
         return;
     }
+    // A new card takes the display over from whatever the last one left behind.
+    _guardUntil = 0.0;
+    [self lowerDarkCurtain];
     NSString *key = [NSString stringWithFormat:@"%@|%@|%@", bundleID ?: @"", title ?: @"", body ?: @""];
     if (_banner && [_bannerKey isEqualToString:key]) {
         SLLog(@"[banner] duplicate ignored, the same card is up");
@@ -1084,7 +1125,11 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     // the moment the screen is on, so the card is never only a flash.
     SLDeviceState presentState = SLReadDeviceState();
     NSTimeInterval hold = _delay + (presentState.screenOn ? 0.0 : 2.0);
-    banner.dismissDelay = hold;
+    // A card in the dark ends with the display: the side button is pressed a moment
+    // before its delay is over, the card stays whole over the black that follows, and the
+    // state machine takes it down once the dark holds. Its own timer is only a net far
+    // behind that, so the card is never faded out over a lit lock screen.
+    banner.dismissDelay = _presentedWhileAsleep ? hold + 5.0 : hold;
     banner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     banner.onDismiss = ^(BOOL byUser) {
         [weakSelf teardownBannerByUser:byUser];
@@ -1109,7 +1154,23 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     // long card is over.
     if (_presentedWhileAsleep) {
         [banner showImmediately];
-        SLKeepDisplayAwake(hold + 2.0);
+        SLKeepDisplayAwake(hold);
+        // A tenth of a second before the card would go, the display takes the side
+        // button the way it would take the user's: the lock screen never gets a frame
+        // between the card and the dark.
+        __weak typeof(self) weakSleep = self;
+        __weak SLBannerView *weakBanner = banner;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(MAX(0.2, hold - 0.1) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            SLBannerPresenter *strongSelf = weakSleep;
+            // Only for this card: a card that replaced this one has its own timer, and a
+            // leftover one here would sleep the display in the middle of that card.
+            if (strongSelf && weakBanner && strongSelf->_banner == weakBanner &&
+                strongSelf->_presentedWhileAsleep && !strongSelf->_sleepingUnderCard) {
+                [strongSelf beginSleepUnderCard];
+            }
+        });
     } else {
         [banner showAnimated];
     }
@@ -1158,28 +1219,182 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
 }
 
 - (void)teardownBannerByUser:(BOOL)byUser {
+    // The display is already fading out under the card: the card goes with the dark, and
+    // the state machine takes it down once the dark holds. Nothing here sleeps or lights
+    // anything, and a tap just drops the card.
+    if (_sleepingUnderCard) {
+        if (byUser) {
+            SLLog(@"[banner] tapped while the display was sleeping, the card is taken down");
+            [self removeCard];
+        }
+        return;
+    }
     // A card whose time ran out hands the phone back to the dark it came from. The fade
-    // starts while the card still covers the lock screen, and the card is taken down only
-    // once the display is dark: taken down first, the lock screen is lit for the fraction
-    // of a second the fade takes, which shows as a flash between the card and the dark.
+    // starts with the card still covering the lock screen, and the card goes only once
+    // the dark has held: taken down any earlier, the lock screen is lit for the fade
+    // itself, and SpringBoard relights the screen a moment after it blanks.
     BOOL fadeFirst = _presentedWhileAsleep && !byUser;
     _presentedWhileAsleep = NO;
     if (fadeFirst && _banner) {
-        SLBannerView *card = _banner;
         SLLog(@"[banner] fading the display out under the card");
+        _sleepingUnderCard = YES;
+        _sleepingSince = CFAbsoluteTimeGetCurrent();
+        _darkSince = 0.0;
+        _relights = 0;
         SLPutDisplayToSleep();
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            SLBannerPresenter *strongSelf = weakSelf;
-            // A notification that arrived in the meantime has its own card up: leave it.
-            if (strongSelf && strongSelf->_banner == card) {
-                [strongSelf removeCard];
-            }
-        });
         return;
     }
     [self removeCard];
+}
+
+/// Presses the side button in software for a card whose delay is nearly over: the display
+/// fades out while the card still covers it, so the lock screen is never seen.
+- (void)beginSleepUnderCard {
+    if (_sleepingUnderCard) {
+        return;
+    }
+    SLLog(@"[banner] the delay is nearly over, sleeping the display before the card goes");
+    _sleepingUnderCard = YES;
+    _sleepingSince = CFAbsoluteTimeGetCurrent();
+    _darkSince = 0.0;
+    _relights = 0;
+    SLPutDisplayToSleep();
+}
+
+/// Watches the display for a few seconds after a card handed it back to the dark.
+/// SpringBoard has been seen to light it once more while its own fade finishes, and the
+/// frame it draws then is the sheet's; that one relight, and one only, is put back to
+/// sleep. Anything later is a wake the user asked for — a tap on the dark screen — and
+/// their lock screen is theirs: the watch lets go there instead of pressing the side
+/// button at them again and again.
+- (void)guardDarkAfterCard:(SLDeviceState)state {
+    if (_guardUntil <= 0.0) {
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now >= _guardUntil) {
+        [self endDarkGuard:state];
+        return;
+    }
+    // The user unlocked the phone: the dark is theirs to leave.
+    if (!SLStateIsLocked(state)) {
+        SLLog(@"[banner] the phone was unlocked, the watch ends");
+        _guardUntil = 0.0;
+        [self lowerDarkCurtain];
+        return;
+    }
+    if (!state.screenOn) {
+        return;
+    }
+    NSTimeInterval sinceSleep = now - SLLastSleepRequest();
+    if (sinceSleep <= 1.5 && _guardRelights < 1) {
+        _guardRelights++;
+        SLLog(@"[power] the display lit up %.2fs after the sleep, the fade racing it: sleeping it once more",
+              sinceSleep);
+        SLPutDisplayToSleep();
+        return;
+    }
+    SLLog(@"[power] the display came back %.1fs after the card left, a wake asked for: leaving it alone",
+          now - _guardSince);
+    _guardUntil = 0.0;
+    [self lowerDarkCurtain];
+}
+
+- (void)startDarkGuard {
+    _guardSince = CFAbsoluteTimeGetCurrent();
+    _guardUntil = _guardSince + 7.0;
+    // One extra side-button press for the whole end of a card, shared with the stretch
+    // under the card: a display that keeps coming back is the user's, not SpringBoard's.
+    _guardRelights = _relights;
+    [self raiseDarkCurtain];
+}
+
+- (void)raiseDarkCurtain {
+    UIView *host = SLCoverSheetWindow();
+    if (!host) {
+        return;
+    }
+    if (!_curtain || _curtain.superview != host) {
+        [_curtain removeFromSuperview];
+        UIView *curtain = [[UIView alloc] initWithFrame:host.bounds];
+        curtain.backgroundColor = [UIColor blackColor];
+        curtain.userInteractionEnabled = NO;
+        curtain.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        _curtain = curtain;
+        [host addSubview:curtain];
+    }
+    [host bringSubviewToFront:_curtain];
+    SLLog(@"[banner] a black sheet up over the lock screen while the display settles");
+}
+
+- (void)lowerDarkCurtain {
+    if (!_curtain) {
+        return;
+    }
+    [_curtain removeFromSuperview];
+    _curtain = nil;
+    SLLog(@"[banner] the black sheet is taken down");
+}
+
+/// Ends the watch once its seconds are over. A display still lit at that point has been lit
+/// for the whole watch, which means the user woke it and this tweak already stopped
+/// arguing: it is left lit, and the sheet comes off so the lock screen they asked for is
+/// what they see.
+- (void)endDarkGuard:(SLDeviceState)state {
+    _guardUntil = 0.0;
+    if (state.screenOn) {
+        SLLog(@"[power] the watch ends with the display lit, leaving it to the user");
+    }
+    [self lowerDarkCurtain];
+}
+
+/// Keeps the card up while the display goes dark beneath it, and sleeps it again when
+/// SpringBoard relights the screen the moment it blanked (the lock screen would otherwise
+/// flash between the card and the dark). Gives up after a few attempts or a few seconds,
+/// so a wake the user asked for is never fought for long.
+- (void)followSleepUnderCard:(SLDeviceState)state {
+    if (!_sleepingUnderCard) {
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval elapsed = now - _sleepingSince;
+    if (elapsed > 5.0) {
+        SLLog(@"[banner] card removed, the sleep took %.1fs", elapsed);
+        [self startDarkGuard];
+        [self removeCard];
+        return;
+    }
+    if (state.screenOn) {
+        if (_darkSince <= 0.0) {
+            return;
+        }
+        _darkSince = 0.0;
+        NSTimeInterval sinceSleep = now - SLLastSleepRequest();
+        if (sinceSleep > 1.5 || _relights >= 1) {
+            // Long after this tweak's fade, or one relight too many: that is the user
+            // waking the phone, not SpringBoard finishing its own. The card goes and the
+            // display is left lit with the lock screen the wake was for.
+            SLLog(@"[banner] the display came back %.1fs after the fade, taking the card off",
+                  elapsed);
+            [self removeCard];
+            return;
+        }
+        _relights++;
+        SLLog(@"[power] the display lit up again %.1fs after the fade, sleeping it again",
+              elapsed);
+        SLPutDisplayToSleep();
+        return;
+    }
+    if (_darkSince <= 0.0) {
+        _darkSince = now;
+        return;
+    }
+    // A short stretch of dark means the fade held: the card can go without being seen.
+    if (now - _darkSince >= 1.0) {
+        SLLog(@"[banner] card removed, the dark held");
+        [self startDarkGuard];
+        [self removeCard];
+    }
 }
 
 /// Takes the card down and says why it went. Nothing here touches the backlight.
@@ -1188,12 +1403,18 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     _banner = nil;
     _bannerKey = nil;
     _window.hidden = YES;
+    _sleepingUnderCard = NO;
+    _presentedWhileAsleep = NO;
     SLLog(@"[banner] dismissed");
 }
 
 /// The display went off underneath the card: drop it without touching the backlight.
 - (void)hideBannerForScreenOff {
     if (!_banner) {
+        return;
+    }
+    if (_sleepingUnderCard) {
+        SLLog(@"[banner] the screen went off under the card, keeping it while the dark holds");
         return;
     }
     [_banner removeFromSuperview];
