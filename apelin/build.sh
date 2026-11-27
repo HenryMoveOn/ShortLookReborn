@@ -11,7 +11,7 @@ set -eu
 : "${APELIN_CONFIGURATION:?}"
 
 PKG_ID="com.moveon.shortlookreborn"
-VERSION="0.1.0"
+VERSION="1.0.0"
 PKG_NAME="ShortLook Reborn"
 PKG_AUTHOR="shortlookReborn-Ai"
 TWEAK_NAME="ShortLook"
