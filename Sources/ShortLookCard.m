@@ -340,6 +340,7 @@ static UIImage *SLIconForBundle(NSString *bundleID) {
                            body:(nullable NSString *)body
                           image:(nullable UIImage *)image;
 - (void)showAnimated;
+- (void)showImmediately;
 - (void)dismissAnimatedByUser:(BOOL)byUser;
 @end
 
@@ -504,7 +505,16 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     [UIView animateWithDuration:0.55 delay:0.0 usingSpringWithDamping:0.82 initialSpringVelocity:0.6 options:0 animations:^{
         self->_cardBox.transform = CGAffineTransformIdentity;
     } completion:nil];
+    [self startDismissTimer];
+}
 
+- (void)showImmediately {
+    self.alpha = 1.0;
+    _cardBox.transform = CGAffineTransformIdentity;
+    [self startDismissTimer];
+}
+
+- (void)startDismissTimer {
     if (self.dismissDelay > 0.5) {
         __weak typeof(self) weakSelf = self;
         _timer = [NSTimer scheduledTimerWithTimeInterval:self.dismissDelay repeats:NO block:^(NSTimer *timer) {
@@ -565,9 +575,60 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
 
 #pragma mark - power
 
-// The display lit up for the notification goes back to sleep on its own once the card
-// is gone; poking SBBacklightController's private selectors from here only added a way
-// to disturb SpringBoard's power state.
+// The card is only drawn while the phone sleeps, so the display it appears on is one the
+// notification woke a moment before, and SpringBoard dims and blanks that display again
+// after a few seconds: well before a card with a ten second delay is over. The display
+// is therefore held lit while the card is up, and put back to sleep when the card leaves
+// on its own. A card the user taps leaves the lock screen the wake was for.
+
+static id SLBacklightController(void) {
+    return SLSharedInstance(@"SBBacklightController");
+}
+
+/// SBScreenBacklightState is SpringBoard's own enum and no header here spells it out, so
+/// "off" is taken from the value the running controller reports while the display is
+/// lit: the states run from one end to the other, 0 and 2 being its two ends.
+static long long SLBacklightOffState(long long litState) {
+    return litState == 0 ? 2 : 0;
+}
+
+static void SLKeepDisplayAwake(NSTimeInterval seconds) {
+    id backlight = SLBacklightController();
+    SEL selector = NSSelectorFromString(@"preventIdleSleepForNumberOfSeconds:");
+    if (!backlight || ![backlight respondsToSelector:selector]) {
+        SLLog(@"[power] no preventIdleSleepForNumberOfSeconds:, the display sleeps on its own");
+        return;
+    }
+    ((void (*)(id, SEL, double))objc_msgSend)(backlight, selector, seconds);
+    SLLog(@"[power] display held awake for %.1fs (state=%llu)", seconds,
+          SLReadUnsigned(backlight, @"backlightState", NULL));
+}
+
+static void SLPutDisplayToSleep(void) {
+    id backlight = SLBacklightController();
+    SEL selector = NSSelectorFromString(@"setBacklightState:source:");
+    if (!backlight || ![backlight respondsToSelector:selector]) {
+        SLLog(@"[power] no setBacklightState:source:, the display stays on");
+        return;
+    }
+    BOOL known = NO;
+    BOOL screenOn = SLReadBool(backlight, @"screenIsOn", &known);
+    unsigned long long state = SLReadUnsigned(backlight, @"backlightState", NULL);
+    if (known && !screenOn) {
+        SLLog(@"[power] the display is already off (state=%llu)", state);
+        return;
+    }
+    long long off = SLBacklightOffState((long long)state);
+    SLLog(@"[power] display to sleep: state=%llu -> %lld", state, off);
+    ((void (*)(id, SEL, long long, long long))objc_msgSend)(backlight, selector, off, 1);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        id later = SLBacklightController();
+        SLLog(@"[power] after the sleep request: screenOn=%d state=%llu",
+              (int)SLReadBool(later, @"screenIsOn", NULL),
+              SLReadUnsigned(later, @"backlightState", NULL));
+    });
+}
 
 
 #pragma mark - overlay window
@@ -604,6 +665,9 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     CFAbsoluteTime _lastAsleepTime;
     CFAbsoluteTime _wokeTime;
     BOOL _blanked;
+    // The card on screen was asked for by a notification that arrived while the phone
+    // slept, so the display belongs to the dark state until the card is dismissed.
+    BOOL _presentedWhileAsleep;
     NSTimer *_stateTimer;
 }
 
@@ -760,6 +824,7 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         SLLog(@"[banner] skipped, disabled");
         return;
     }
+    BOOL fromSleep = NO;
     if (!forced) {
         SLDeviceState state = SLReadDeviceState();
         BOOL asleepNow = SLStateIsAsleep(state);
@@ -779,10 +844,30 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
             SLLog(@"[banner] screen lit %.1fs after waking, treating as asleep",
                   asleepRecently ? age : wakeAge);
         }
+        fromSleep = YES;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_presentedWhileAsleep = fromSleep;
         [self showBannerForBundle:bundleID appName:appName title:title body:body];
     });
+}
+
+/// The cover sheet window is the lock screen itself. A card drawn inside it is part of
+/// the very first frame the display draws when a notification lights it, so the lock
+/// screen and its own banner are never seen before the card.
+static UIWindow *SLCoverSheetWindow(void) {
+    for (UIScene *sceneObject in [UIApplication sharedApplication].connectedScenes) {
+        if (![sceneObject isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        for (UIWindow *window in ((UIWindowScene *)sceneObject).windows) {
+            NSString *name = NSStringFromClass([window class]);
+            if ([name isEqualToString:@"SBCoverSheetWindow"]) {
+                return window;
+            }
+        }
+    }
+    return nil;
 }
 
 /// The lock screen may live in a scene of its own while SpringBoard's other windows
@@ -865,7 +950,17 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     }
     _bannerKey = [key copy];
     CGFloat level = MAX(10000.0, topLevel + 1.0);
-    if (!_window || _window.windowScene != scene) {
+
+    // The lock screen window is the host whenever it is there: the card becomes part of
+    // the lock screen's own content, so it is drawn in the first frame the display
+    // lights up for the notification instead of a moment after it.
+    UIWindow *coverSheet = SLCoverSheetWindow();
+    if (coverSheet) {
+        if (_window) {
+            _window.hidden = YES;
+            _window = nil;
+        }
+    } else if (!_window || _window.windowScene != scene) {
         _window.hidden = YES;
         _window = nil;
         SLWindow *window = [[SLWindow alloc] initWithWindowScene:scene];
@@ -874,11 +969,15 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
         window.windowLevel = level;
         _window = window;
     }
-    _window.windowLevel = level;
+    if (_window) {
+        _window.windowLevel = level;
+    }
 
     [_banner removeFromSuperview];
     _banner = nil;
-    _window.hidden = YES;
+    if (_window) {
+        _window.hidden = YES;
+    }
 
     UIImage *icon = SLIconForBundle(bundleID);
     NSString *name = appName.length ? appName : SLAppNameForBundle(bundleID);
@@ -894,26 +993,49 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     SLDeviceState presentState = SLReadDeviceState();
     NSTimeInterval hold = _delay + (presentState.screenOn ? 0.0 : 2.0);
     banner.dismissDelay = hold;
-    banner.frame = _window.bounds;
     banner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     banner.onDismiss = ^(BOOL byUser) {
         [weakSelf teardownBannerByUser:byUser];
     };
-    [_window addSubview:banner];
+    if (coverSheet) {
+        banner.frame = coverSheet.bounds;
+        [coverSheet addSubview:banner];
+        [coverSheet bringSubviewToFront:banner];
+    } else {
+        banner.frame = _window.bounds;
+        [_window addSubview:banner];
+        _window.hidden = NO;
+        // Setting the level again after unhiding re-inserts the window in its scene,
+        // which keeps it above a lock screen window that appeared in the meantime.
+        _window.windowLevel = level;
+    }
     _banner = banner;
-    _window.hidden = NO;
-    // Setting the level again after unhiding re-inserts the window in its scene, which
-    // keeps it above a lock screen window that appeared in the meantime.
-    _window.windowLevel = level;
-    [banner showAnimated];
+    // A card asked for by a notification that arrived while the phone slept belongs to
+    // the dark state: no entrance animation, so the card is complete in the first frame
+    // the wake draws and nothing of the lock screen is seen before it. The display is
+    // then held lit for the whole delay, since SpringBoard blanks it again long before a
+    // long card is over.
+    if (_presentedWhileAsleep) {
+        [banner showImmediately];
+        SLKeepDisplayAwake(hold + 2.0);
+    } else {
+        [banner showAnimated];
+    }
 
     SLLog(@"[banner] presented app=%@ bundle=%@ title=%@ body=%@ icon=%dx%d delay=%.1f hold=%.1f",
           name, bundleID, title, body,
           (int)icon.size.width, (int)icon.size.height, _delay, hold);
-    SLLog(@"[banner] window scene=%@ hidden=%d level=%.0f alpha=%.2f screen=%@ banner=%dx%d",
-          _window.windowScene.session.role ?: @"(none)", _window.hidden, _window.windowLevel,
-          _window.alpha, _window.screen ? @"yes" : @"nil",
-          (int)banner.bounds.size.width, (int)banner.bounds.size.height);
+    if (coverSheet) {
+        SLLog(@"[banner] hosted on SBCoverSheetWindow level=%.0f frame=%dx%d banner=%dx%d",
+              coverSheet.windowLevel, (int)coverSheet.bounds.size.width,
+              (int)coverSheet.bounds.size.height,
+              (int)banner.bounds.size.width, (int)banner.bounds.size.height);
+    } else {
+        SLLog(@"[banner] window scene=%@ hidden=%d level=%.0f alpha=%.2f screen=%@ banner=%dx%d",
+              _window.windowScene.session.role ?: @"(none)", _window.hidden, _window.windowLevel,
+              _window.alpha, _window.screen ? @"yes" : @"nil",
+              (int)banner.bounds.size.width, (int)banner.bounds.size.height);
+    }
 
 #if SL_DEBUG_TRIGGER
     // Debug builds only, and only with the dump file present: whatever else SpringBoard
@@ -949,6 +1071,12 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     _bannerKey = nil;
     _window.hidden = YES;
     SLLog(@"[banner] dismissed (byUser=%d)", byUser);
+    // Untouched, the card returns the phone to the dark it came from. A tap leaves the
+    // lock screen the notification's wake was for, with the display still lit.
+    if (_presentedWhileAsleep && !byUser) {
+        SLPutDisplayToSleep();
+    }
+    _presentedWhileAsleep = NO;
 }
 
 /// The display went off underneath the card: drop it without touching the backlight.
@@ -960,6 +1088,7 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     _banner = nil;
     _bannerKey = nil;
     _window.hidden = YES;
+    _presentedWhileAsleep = NO;
     SLLog(@"[banner] removed, the screen went off");
 }
 

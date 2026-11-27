@@ -6,7 +6,6 @@ NS_ASSUME_NONNULL_BEGIN
 void SLLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 /// Truncates the diagnostic log.
 void SLResetLog(void);
-
 @interface SLBannerPresenter : NSObject
 
 + (instancetype)shared;
