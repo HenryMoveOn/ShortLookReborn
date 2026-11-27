@@ -1,0 +1,600 @@
+#import "ShortLookCard.h"
+
+#import <QuartzCore/QuartzCore.h>
+#import <notify.h>
+#import <objc/runtime.h>
+
+#define SL_LOG_PATH "/private/var/tmp/shortlookReborn.log"
+#define SL_TEST_NOTE "local.apelin.shortlook.test"
+#define SL_PREFS_NOTE APELIN_PACKAGE_ID "/changed"
+
+#pragma mark - log
+
+void SLResetLog(void) {
+    [[NSFileManager defaultManager] createFileAtPath:@SL_LOG_PATH
+                                            contents:[NSData data]
+                                          attributes:nil];
+}
+
+void SLLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+
+    [lock lock];
+    NSString *path = @SL_LOG_PATH;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [[NSFileManager defaultManager] createFileAtPath:path
+                                                contents:[NSData data]
+                                              attributes:nil];
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    @try {
+        [handle seekToEndOfFile];
+        [handle writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    } @catch (__unused NSException *exception) {
+    }
+    [lock unlock];
+}
+
+#pragma mark - preferences
+
+static BOOL SLPrefBool(NSString *key, BOOL fallback) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue((__bridge CFStringRef)key,
+                                                        CFSTR(APELIN_PACKAGE_ID));
+    BOOL result = fallback;
+    if (value) {
+        if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+            result = CFBooleanGetValue((CFBooleanRef)value);
+        } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+            int number = 0;
+            CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &number);
+            result = (number != 0);
+        }
+        CFRelease(value);
+    }
+    return result;
+}
+
+static double SLPrefDouble(NSString *key, double fallback) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue((__bridge CFStringRef)key,
+                                                        CFSTR(APELIN_PACKAGE_ID));
+    double result = fallback;
+    if (value) {
+        if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &result);
+        }
+        CFRelease(value);
+    }
+    return result;
+}
+
+#pragma mark - app metadata
+
+@interface UIImage (ShortLookIcons)
++ (nullable UIImage *)_applicationIconImageForBundleIdentifier:(NSString *)bundleIdentifier
+                                                       format:(int)format
+                                                        scale:(CGFloat)scale;
+@end
+
+static NSString *SLAppNameForBundle(NSString *bundleID) {
+    if (bundleID.length == 0) {
+        return @"通知";
+    }
+    NSString *name = nil;
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    if (proxyClass) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        @try {
+            id proxy = [proxyClass performSelector:NSSelectorFromString(@"applicationProxyForIdentifier:")
+                                        withObject:bundleID];
+            if (proxy) {
+                id candidate = [proxy performSelector:NSSelectorFromString(@"localizedName")];
+                if ([candidate isKindOfClass:[NSString class]]) {
+                    name = candidate;
+                }
+            }
+        } @catch (__unused NSException *exception) {
+        }
+#pragma clang diagnostic pop
+    }
+    return name.length ? name : bundleID;
+}
+
+static UIImage *SLIconForBundle(NSString *bundleID) {
+    if (bundleID.length == 0 || ![UIImage respondsToSelector:@selector(_applicationIconImageForBundleIdentifier:format:scale:)]) {
+        return nil;
+    }
+    UIImage *icon = nil;
+    @try {
+        icon = [UIImage _applicationIconImageForBundleIdentifier:bundleID format:10 scale:3.0];
+    } @catch (__unused NSException *exception) {
+        icon = nil;
+    }
+    return icon;
+}
+
+#pragma mark - icon view
+
+@interface SLIconView : UIView
+@property (nonatomic, strong, nullable) UIImage *iconImage;
+@property (nonatomic, copy, nullable) NSString *fallbackText;
+@end
+
+@implementation SLIconView {
+    UIImageView *_imageView;
+    UILabel *_label;
+    CAGradientLayer *_gradient;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.layer.cornerRadius = 24;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.clipsToBounds = YES;
+        self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+
+        _gradient = [CAGradientLayer layer];
+        _gradient.colors = @[(id)[UIColor colorWithRed:0.28 green:0.44 blue:0.95 alpha:1.0].CGColor,
+                             (id)[UIColor colorWithRed:0.58 green:0.30 blue:0.92 alpha:1.0].CGColor];
+        _gradient.startPoint = CGPointMake(0.0, 0.0);
+        _gradient.endPoint = CGPointMake(1.0, 1.0);
+        [self.layer addSublayer:_gradient];
+
+        _imageView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _imageView.contentMode = UIViewContentModeScaleAspectFill;
+        _imageView.clipsToBounds = YES;
+        _imageView.hidden = YES;
+        [self addSubview:_imageView];
+
+        _label = [[UILabel alloc] initWithFrame:CGRectZero];
+        _label.font = [UIFont systemFontOfSize:44 weight:UIFontWeightBold];
+        _label.textColor = [UIColor whiteColor];
+        _label.textAlignment = NSTextAlignmentCenter;
+        [self addSubview:_label];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _gradient.frame = self.bounds;
+    _imageView.frame = self.bounds;
+    _label.frame = self.bounds;
+}
+
+- (void)setIconImage:(UIImage *)iconImage {
+    _iconImage = iconImage;
+    _imageView.image = iconImage;
+    _imageView.hidden = (iconImage == nil);
+    _label.hidden = (iconImage != nil);
+    _gradient.hidden = (iconImage != nil);
+}
+
+- (void)setFallbackText:(NSString *)fallbackText {
+    _fallbackText = [fallbackText copy];
+    _label.text = fallbackText.length ? [fallbackText substringToIndex:1].uppercaseString : @"\u2022";
+}
+
+@end
+
+#pragma mark - banner view
+
+@interface SLBannerView : UIView
+@property (nonatomic, copy, nullable) void (^onDismiss)(void);
+@property (nonatomic, assign) NSTimeInterval dismissDelay;
+- (instancetype)initWithAppName:(nullable NSString *)appName
+                          title:(nullable NSString *)title
+                           body:(nullable NSString *)body
+                          image:(nullable UIImage *)image
+                            dim:(BOOL)dim;
+- (void)showAnimated;
+- (void)dismissAnimated;
+@end
+
+@implementation SLBannerView {
+    UIVisualEffectView *_backdrop;
+    UIView *_dimView;
+    UIView *_cardBox;
+    UIVisualEffectView *_card;
+    NSTimer *_timer;
+    BOOL _dismissing;
+}
+
+static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInteger lines, CGFloat kern) {
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.font = font;
+    label.textColor = color;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.numberOfLines = (NSInteger)lines;
+    if (kern > 0.0 && text.length) {
+        NSMutableAttributedString *attributed = [[NSMutableAttributedString alloc] initWithString:text];
+        [attributed addAttribute:NSKernAttributeName value:@(kern) range:NSMakeRange(0, text.length)];
+        label.attributedText = attributed;
+    } else {
+        label.text = text;
+    }
+    return label;
+}
+
+- (instancetype)initWithAppName:(NSString *)appName
+                          title:(NSString *)title
+                           body:(NSString *)body
+                          image:(UIImage *)image
+                            dim:(BOOL)dim {
+    self = [super initWithFrame:CGRectZero];
+    if (!self) {
+        return nil;
+    }
+    self.backgroundColor = [UIColor clearColor];
+
+    _backdrop = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
+    [self addSubview:_backdrop];
+
+    if (dim) {
+        _dimView = [[UIView alloc] initWithFrame:CGRectZero];
+        _dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.30];
+        [_backdrop.contentView addSubview:_dimView];
+    }
+
+    _cardBox = [[UIView alloc] initWithFrame:CGRectZero];
+    _cardBox.translatesAutoresizingMaskIntoConstraints = NO;
+    _cardBox.layer.shadowColor = [UIColor blackColor].CGColor;
+    _cardBox.layer.shadowOpacity = 0.38f;
+    _cardBox.layer.shadowRadius = 30.0;
+    _cardBox.layer.shadowOffset = CGSizeMake(0.0, 16.0);
+    [self addSubview:_cardBox];
+
+    _card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThickMaterialDark]];
+    _card.translatesAutoresizingMaskIntoConstraints = NO;
+    _card.layer.cornerRadius = 34.0;
+    _card.layer.cornerCurve = kCACornerCurveContinuous;
+    _card.layer.borderWidth = 0.5;
+    _card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.14].CGColor;
+    _card.clipsToBounds = YES;
+    [_cardBox addSubview:_card];
+
+    UIView *content = _card.contentView;
+
+    NSString *name = appName.length ? appName : @"通知";
+    NSString *headline = title.length ? title : name;
+    if (body.length == 0) {
+        body = nil;
+    }
+
+    SLIconView *icon = [[SLIconView alloc] initWithFrame:CGRectZero];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.iconImage = image;
+    icon.fallbackText = name;
+    [content addSubview:icon];
+
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray array];
+
+    UILabel *appLabel = SLMakeLabel(name.localizedUppercaseString,
+                                    [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold],
+                                    [UIColor colorWithWhite:1 alpha:0.62],
+                                    1,
+                                    1.4);
+
+    UILabel *titleLabel = SLMakeLabel(headline,
+                                      [UIFont systemFontOfSize:27.0 weight:UIFontWeightBold],
+                                      [UIColor whiteColor],
+                                      2,
+                                      0.0);
+
+    UILabel *bodyLabel = body.length ? SLMakeLabel(body,
+                                                   [UIFont systemFontOfSize:17.0 weight:UIFontWeightRegular],
+                                                   [UIColor colorWithWhite:1 alpha:0.84],
+                                                   3,
+                                                   0.0) : nil;
+
+    [constraints addObject:[icon.topAnchor constraintEqualToAnchor:content.topAnchor constant:28.0]];
+    [constraints addObject:[icon.centerXAnchor constraintEqualToAnchor:content.centerXAnchor]];
+    [constraints addObject:[icon.widthAnchor constraintEqualToConstant:96.0]];
+    [constraints addObject:[icon.heightAnchor constraintEqualToConstant:96.0]];
+
+    UIView *previous = icon;
+    CGFloat gaps[3] = {16.0, 8.0, 8.0};
+    NSArray<UILabel *> *labels = appLabel && titleLabel ? @[appLabel, titleLabel] : @[titleLabel];
+    if (bodyLabel) {
+        labels = [labels arrayByAddingObject:bodyLabel];
+    }
+    for (NSUInteger index = 0; index < labels.count; index++) {
+        UILabel *label = labels[index];
+        [content addSubview:label];
+        [constraints addObject:[label.topAnchor constraintEqualToAnchor:previous.bottomAnchor
+                                                               constant:gaps[MIN(index, (NSUInteger)2)]]];
+        [constraints addObject:[label.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:26.0]];
+        [constraints addObject:[label.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-26.0]];
+        previous = label;
+    }
+    [constraints addObject:[previous.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-28.0]];
+
+    [constraints addObject:[_card.topAnchor constraintEqualToAnchor:_cardBox.topAnchor]];
+    [constraints addObject:[_card.bottomAnchor constraintEqualToAnchor:_cardBox.bottomAnchor]];
+    [constraints addObject:[_card.leadingAnchor constraintEqualToAnchor:_cardBox.leadingAnchor]];
+    [constraints addObject:[_card.trailingAnchor constraintEqualToAnchor:_cardBox.trailingAnchor]];
+
+    [constraints addObject:[_cardBox.centerXAnchor constraintEqualToAnchor:self.centerXAnchor]];
+    [constraints addObject:[NSLayoutConstraint constraintWithItem:_cardBox
+                                                       attribute:NSLayoutAttributeCenterY
+                                                       relatedBy:NSLayoutRelationEqual
+                                                          toItem:self
+                                                       attribute:NSLayoutAttributeCenterY
+                                                      multiplier:0.88
+                                                        constant:0.0]];
+
+    NSLayoutConstraint *width = [_cardBox.widthAnchor constraintEqualToAnchor:self.widthAnchor constant:-44.0];
+    width.priority = 999;
+    [constraints addObject:width];
+    [constraints addObject:[_cardBox.widthAnchor constraintLessThanOrEqualToConstant:430.0]];
+    [constraints addObject:[_cardBox.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:22.0]];
+    [constraints addObject:[_cardBox.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-22.0]];
+
+    [NSLayoutConstraint activateConstraints:constraints];
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleTap:)];
+    [self addGestureRecognizer:tap];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+    [_cardBox addGestureRecognizer:pan];
+
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _backdrop.frame = self.bounds;
+    _dimView.frame = _backdrop.contentView.bounds;
+    _cardBox.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:_cardBox.bounds cornerRadius:34.0].CGPath;
+}
+
+- (void)showAnimated {
+    self.alpha = 0.0;
+    _cardBox.transform = CGAffineTransformMakeScale(1.08, 1.08);
+    [UIView animateWithDuration:0.26 delay:0.0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self.alpha = 1.0;
+    } completion:nil];
+    [UIView animateWithDuration:0.55 delay:0.0 usingSpringWithDamping:0.82 initialSpringVelocity:0.6 options:0 animations:^{
+        self->_cardBox.transform = CGAffineTransformIdentity;
+    } completion:nil];
+
+    if (self.dismissDelay > 0.5) {
+        __weak typeof(self) weakSelf = self;
+        _timer = [NSTimer scheduledTimerWithTimeInterval:self.dismissDelay repeats:NO block:^(NSTimer *timer) {
+            [weakSelf dismissAnimated];
+        }];
+    }
+}
+
+- (void)dismissAnimated {
+    if (_dismissing) {
+        return;
+    }
+    _dismissing = YES;
+    [_timer invalidate];
+    _timer = nil;
+    self.userInteractionEnabled = NO;
+    [UIView animateWithDuration:0.24 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+        self.alpha = 0.0;
+        self->_cardBox.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    } completion:^(BOOL finished) {
+        if (self.onDismiss) {
+            self.onDismiss();
+        }
+    }];
+}
+
+- (void)handleTap:(__unused UITapGestureRecognizer *)recognizer {
+    [self dismissAnimated];
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)recognizer {
+    CGPoint translation = [recognizer translationInView:self];
+    if (recognizer.state == UIGestureRecognizerStateChanged) {
+        CGFloat offset = MIN(0.0, translation.y);
+        _cardBox.transform = CGAffineTransformMakeTranslation(0.0, offset);
+        self.alpha = 1.0 - MIN(0.9, (-offset) / 360.0);
+    } else if (recognizer.state == UIGestureRecognizerStateEnded ||
+               recognizer.state == UIGestureRecognizerStateCancelled) {
+        CGPoint velocity = [recognizer velocityInView:self];
+        if (translation.y < -70.0 || velocity.y < -600.0) {
+            [self dismissAnimated];
+        } else {
+            [UIView animateWithDuration:0.32 delay:0.0 usingSpringWithDamping:0.8 initialSpringVelocity:0.0 options:0 animations:^{
+                self->_cardBox.transform = CGAffineTransformIdentity;
+                self.alpha = 1.0;
+            } completion:nil];
+        }
+    }
+}
+
+@end
+
+#pragma mark - overlay window
+
+@interface SLWindow : UIWindow
+@end
+
+@implementation SLWindow
+@end
+
+#pragma mark - presenter
+
+@interface SLBannerPresenter ()
+- (void)presentWithBundleID:(nullable NSString *)bundleID
+                    appName:(nullable NSString *)appName
+                      title:(nullable NSString *)title
+                       body:(nullable NSString *)body
+                     forced:(BOOL)forced;
+@end
+
+@implementation SLBannerPresenter {
+    UIWindow *_window;
+    SLBannerView *_banner;
+    BOOL _enabled;
+    NSTimeInterval _delay;
+    BOOL _dim;
+}
+
++ (instancetype)shared {
+    static SLBannerPresenter *shared;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        shared = [[SLBannerPresenter alloc] init];
+    });
+    return shared;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _enabled = YES;
+        _delay = 6.0;
+        _dim = YES;
+        [self reloadSettings];
+
+        __weak typeof(self) weakSelf = self;
+        int token = 0;
+        notify_register_dispatch(SL_PREFS_NOTE, &token, dispatch_get_main_queue(), ^(int registrationToken) {
+            (void)registrationToken;
+            SLBannerPresenter *strongSelf = weakSelf;
+            [strongSelf reloadSettings];
+            SLLog(@"[prefs] reloaded, enabled=%d delay=%.1f dim=%d",
+                  strongSelf->_enabled, strongSelf->_delay, strongSelf->_dim);
+        });
+        int testToken = 0;
+        notify_register_dispatch(SL_TEST_NOTE, &testToken, dispatch_get_main_queue(), ^(int registrationToken) {
+            (void)registrationToken;
+            SLLog(@"[prefs] test banner requested");
+            [weakSelf presentTestBanner];
+        });
+    }
+    return self;
+}
+
+- (void)reloadSettings {
+    _enabled = SLPrefBool(@"enabled", YES);
+    double delay = SLPrefDouble(@"dismissDelay", 6.0);
+    if (delay > 0.0 && delay <= 1.0) {
+        delay = 2.0 + delay * 10.0;
+    }
+    _delay = MIN(30.0, MAX(1.0, delay));
+    _dim = SLPrefBool(@"dimBackground", YES);
+}
+
+- (BOOL)isEnabled {
+    return _enabled;
+}
+
+- (void)presentTestBanner {
+    [self presentWithBundleID:@"com.apple.MobileSMS"
+                      appName:@"信息"
+                        title:@"Alex"
+                         body:@"今晚一起吃饭吗？我在楼下等你。"
+                      forced:YES];
+}
+
+- (void)presentWithBundleID:(NSString *)bundleID
+                    appName:(NSString *)appName
+                      title:(NSString *)title
+                       body:(NSString *)body {
+    [self presentWithBundleID:bundleID appName:appName title:title body:body forced:NO];
+}
+
+- (void)presentWithBundleID:(NSString *)bundleID
+                    appName:(NSString *)appName
+                      title:(NSString *)title
+                       body:(NSString *)body
+                     forced:(BOOL)forced {
+    if (!forced && !_enabled) {
+        SLLog(@"[banner] skipped, disabled");
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self showBannerForBundle:bundleID appName:appName title:title body:body];
+    });
+}
+
+- (UIWindowScene *)targetScene {
+    UIWindowScene *fallback = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        if (scene.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)scene;
+        }
+        if (!fallback) {
+            fallback = (UIWindowScene *)scene;
+        }
+    }
+    return fallback;
+}
+
+- (void)showBannerForBundle:(NSString *)bundleID
+                    appName:(NSString *)appName
+                      title:(NSString *)title
+                       body:(NSString *)body {
+    UIWindowScene *scene = [self targetScene];
+    if (!scene) {
+        SLLog(@"[banner] no window scene");
+        return;
+    }
+    if (!_window || _window.windowScene != scene) {
+        _window.hidden = YES;
+        _window = nil;
+        SLWindow *window = [[SLWindow alloc] initWithWindowScene:scene];
+        window.frame = scene.coordinateSpace.bounds;
+        window.backgroundColor = [UIColor clearColor];
+        window.windowLevel = 10000.0;
+        window.hidden = YES;
+        _window = window;
+    }
+
+    [_banner removeFromSuperview];
+    _banner = nil;
+    _window.hidden = YES;
+
+    UIImage *icon = SLIconForBundle(bundleID);
+    NSString *name = appName.length ? appName : SLAppNameForBundle(bundleID);
+
+    __weak typeof(self) weakSelf = self;
+    SLBannerView *banner = [[SLBannerView alloc] initWithAppName:name
+                                                          title:title
+                                                           body:body
+                                                          image:icon
+                                                            dim:_dim];
+    banner.dismissDelay = _delay;
+    banner.frame = _window.bounds;
+    banner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    banner.onDismiss = ^{
+        [weakSelf teardownBanner];
+    };
+    [_window addSubview:banner];
+    _banner = banner;
+    _window.hidden = NO;
+    [banner showAnimated];
+
+    SLLog(@"[banner] presented app=%@ bundle=%@ title=%@ body=%@ icon=%dx%d delay=%.1f",
+          name, bundleID, title, body,
+          (int)icon.size.width, (int)icon.size.height, _delay);
+}
+
+- (void)teardownBanner {
+    [_banner removeFromSuperview];
+    _banner = nil;
+    _window.hidden = YES;
+    SLLog(@"[banner] dismissed");
+}
+
+@end

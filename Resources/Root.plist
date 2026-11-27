@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>title</key>
+	<string>ShortLook Reborn</string>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>通知横幅</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>启用 ShortLook 横幅</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>label</key>
+			<string>停留时间（秒）</string>
+			<key>key</key>
+			<string>dismissDelay</string>
+			<key>min</key>
+			<integer>2</integer>
+			<key>max</key>
+			<integer>12</integer>
+			<key>default</key>
+			<integer>6</integer>
+			<key>PSSliderShowValue</key>
+			<true/>
+			<key>PSSliderIsContinuous</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>背景变暗</string>
+			<key>key</key>
+			<string>dimBackground</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>收到通知时用一张大卡片替代系统横幅：应用图标、标题与正文居中显示；轻点任意位置或向上滑动即可关闭。修改后立即生效。</string>
+		</dict>
+	</array>
+</dict>
+</plist>
