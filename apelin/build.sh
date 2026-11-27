@@ -119,7 +119,7 @@ Package: $PKG_ID
 Name: $PKG_NAME
 Version: $VERSION
 Architecture: $APELIN_ARCHITECTURE
-Description: ShortLook 风格通知横幅：收到通知时以全屏模糊背景上的大卡片显示应用图标、标题与正文，替代系统小横幅。
+Description: ShortLook 风格通知横幅：熄屏/锁屏收到通知时，以纯黑背景上的大卡片显示应用图标、应用名、标题与正文，替代系统小横幅。
 Author: $PKG_AUTHOR
 Maintainer: $PKG_AUTHOR <shortlook@apelin.local>
 Section: Tweaks
