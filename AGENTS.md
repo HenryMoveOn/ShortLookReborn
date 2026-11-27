@@ -39,9 +39,11 @@ iOS 17.1.1 / roothide 上的 ShortLook 风格通知横幅：设备熄屏/锁屏�
   挂在当前前台 `UIWindowScene`）+ `SLBannerView`（纯黑不透明背景、34pt 圆角厚材质卡片、
   96pt 图标、应用名/标题/正文，弹簧入场，自动消失或轻点/上滑关闭）。偏好从
   `CFPreferences` 读，并监听 `<包 id>/changed`。
-  - 关闭有两条路：轻点/上滑 → `teardownBannerByUser:YES`，只把卡片收掉、不碰背光，屏幕
-    停留在锁屏上；等到显示时长 → `teardownBannerByUser:NO`，若这张卡片来自熄屏
-    （`_presentedWhileAsleep`）就调 `SLPutDisplayToSleep()` 让屏幕回到熄灭。
+  - 关闭有两条路：轻点/上滑 → `teardownBannerByUser:YES`，`removeCard` 立刻把卡片收掉、
+    不碰背光，屏幕停留在锁屏上；等到显示时长 → `teardownBannerByUser:NO`，若这张卡片来自
+    熄屏（`_presentedWhileAsleep`）就**先**调 `SLPutDisplayToSleep()` 开始淡出，卡片留在
+    屏幕上 0.6 秒后才拆。顺序反过来（先拆卡片再淡出）会露出一帧亮着的锁屏，看起来像
+    「结束前先亮一下再黑屏」。
   - 熄屏走 `SBBacklightController` 的 `_startFadeOutAnimationFromLockSource:`（传 1，侧键源），
     实测 1.2 秒内变成 `screenOn=0 backlightState=4`，SpringBoard 不动。**不要**直接调
     `setBacklightState:source:` 传 0：实测抛异常把 SpringBoard 打进安全模式。

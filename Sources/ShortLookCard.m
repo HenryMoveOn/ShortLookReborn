@@ -1158,17 +1158,37 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
 }
 
 - (void)teardownBannerByUser:(BOOL)byUser {
+    // A card whose time ran out hands the phone back to the dark it came from. The fade
+    // starts while the card still covers the lock screen, and the card is taken down only
+    // once the display is dark: taken down first, the lock screen is lit for the fraction
+    // of a second the fade takes, which shows as a flash between the card and the dark.
+    BOOL fadeFirst = _presentedWhileAsleep && !byUser;
+    _presentedWhileAsleep = NO;
+    if (fadeFirst && _banner) {
+        SLBannerView *card = _banner;
+        SLLog(@"[banner] fading the display out under the card");
+        SLPutDisplayToSleep();
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            SLBannerPresenter *strongSelf = weakSelf;
+            // A notification that arrived in the meantime has its own card up: leave it.
+            if (strongSelf && strongSelf->_banner == card) {
+                [strongSelf removeCard];
+            }
+        });
+        return;
+    }
+    [self removeCard];
+}
+
+/// Takes the card down and says why it went. Nothing here touches the backlight.
+- (void)removeCard {
     [_banner removeFromSuperview];
     _banner = nil;
     _bannerKey = nil;
     _window.hidden = YES;
-    SLLog(@"[banner] dismissed (byUser=%d)", byUser);
-    // Untouched, the card returns the phone to the dark it came from. A tap leaves the
-    // lock screen the notification's wake was for, with the display still lit.
-    if (_presentedWhileAsleep && !byUser) {
-        SLPutDisplayToSleep();
-    }
-    _presentedWhileAsleep = NO;
+    SLLog(@"[banner] dismissed");
 }
 
 /// The display went off underneath the card: drop it without touching the backlight.
