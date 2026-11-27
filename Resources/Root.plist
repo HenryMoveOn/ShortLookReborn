@@ -28,23 +28,19 @@
 			<key>headerText</key>
 			<string>横幅显示时长</string>
 			<key>footerText</key>
-			<string>「停留时间」是横幅出现后自动消失前停留的秒数，拖动滑条可在 2 到 12 秒之间调整，松手即生效。点按或长按右侧的「6 秒」可直接输入秒数。想提前关掉时，轻点横幅或向上滑动即可。</string>
+			<string>「停留时间」是横幅出现后自动消失前停留的秒数，可在 2 到 10 秒之间调整，松手即生效；滑条右侧实时显示当前秒数，只会停在整秒上。想提前关掉时，轻点横幅或向上滑动即可。</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>label</key>
-			<string>停留时间</string>
+			<key>cellClass</key>
+			<string>SLDelayCell</string>
 			<key>key</key>
 			<string>dismissDelay</string>
-			<key>min</key>
+			<key>minValue</key>
 			<integer>2</integer>
-			<key>max</key>
-			<integer>12</integer>
+			<key>maxValue</key>
+			<integer>10</integer>
 			<key>default</key>
 			<integer>6</integer>
-			<key>PSSliderIsContinuous</key>
-			<false/>
 		</dict>
 		<dict>
 			<key>cell</key>

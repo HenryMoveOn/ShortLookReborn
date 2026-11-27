@@ -20,8 +20,17 @@ void SLResetLog(void) {
 void SLLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
-    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    NSString *body = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
+
+    static NSDateFormatter *formatter;
+    static dispatch_once_t formatterOnce;
+    dispatch_once(&formatterOnce, ^{
+        formatter = [NSDateFormatter new];
+        formatter.dateFormat = @"HH:mm:ss.SSS";
+    });
+    NSString *line = [NSString stringWithFormat:@"[%@] %@",
+                      [formatter stringFromDate:[NSDate date]], body];
 
     static NSLock *lock;
     static dispatch_once_t once;
@@ -718,9 +727,9 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     _enabled = SLPrefBool(@"enabled", YES);
     double delay = SLPrefDouble(@"dismissDelay", 6.0);
     if (delay > 0.0 && delay <= 1.0) {
-        delay = 2.0 + delay * 10.0;
+        delay = 2.0 + delay * 8.0;
     }
-    _delay = MIN(12.0, MAX(2.0, round(delay)));
+    _delay = MIN(10.0, MAX(2.0, round(delay)));
 }
 
 - (BOOL)isEnabled {
@@ -776,27 +785,75 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     });
 }
 
-- (UIWindowScene *)targetScene {
-    UIWindowScene *fallback = nil;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) {
-            continue;
-        }
-        if (scene.activationState == UISceneActivationStateForegroundActive) {
-            return (UIWindowScene *)scene;
-        }
-        if (!fallback) {
-            fallback = (UIWindowScene *)scene;
+/// The lock screen may live in a scene of its own while SpringBoard's other windows
+/// stay in another, and a window drawn in a scene that is not the one on the display
+/// never shows up. So every connected scene is inspected: the one holding SpringBoard's
+/// own screen windows wins (the cover sheet and the home screen are its), and that
+/// scene's highest level tells where our own window has to sit.
+static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wanted) {
+    for (UIWindow *window in scene.windows) {
+        NSString *name = NSStringFromClass([window class]);
+        if ([wanted containsObject:name]) {
+            return YES;
         }
     }
-    return fallback;
+    return NO;
+}
+
+- (UIWindowScene *)targetSceneTopLevel:(CGFloat *)outTopLevel {
+    NSArray<NSString *> *springBoardWindows = @[@"SBCoverSheetWindow", @"SBHomeScreenWindow",
+                                                @"SBMainSwitcherWindow", @"SBStatusBarWindow"];
+    UIWindowScene *best = nil;
+    UIWindowScene *fallback = nil;
+
+    for (UIScene *sceneObject in [UIApplication sharedApplication].connectedScenes) {
+        if (![sceneObject isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        UIWindowScene *scene = (UIWindowScene *)sceneObject;
+        if (SLSceneHasWindowClass(scene, springBoardWindows)) {
+            best = scene;
+            fallback = scene;
+            break;
+        }
+        if (!fallback && [scene.session.role isEqualToString:@"UIWindowSceneSessionRoleApplication"]) {
+            fallback = scene;
+        }
+    }
+    if (!best) {
+        best = fallback;
+    }
+    CGFloat level = 10000.0;
+    if (best) {
+        CGFloat topLevel = -CGFLOAT_MAX;
+        for (UIWindow *window in best.windows) {
+            if (window.hidden || window.alpha < 0.05) {
+                continue;
+            }
+            if (window.windowLevel > topLevel) {
+                topLevel = window.windowLevel;
+            }
+        }
+        if (topLevel != -CGFLOAT_MAX) {
+            level = MAX(level, topLevel + 1.0);
+        }
+    }
+    if (outTopLevel) {
+        *outTopLevel = level;
+    }
+    SLLog(@"[scene] picked %@ role=%@ level=%.0f",
+          NSStringFromClass([best class]),
+          best.session.role ?: @"(none)",
+          level);
+    return best;
 }
 
 - (void)showBannerForBundle:(NSString *)bundleID
                     appName:(NSString *)appName
                       title:(NSString *)title
                        body:(NSString *)body {
-    UIWindowScene *scene = [self targetScene];
+    CGFloat topLevel = 0.0;
+    UIWindowScene *scene = [self targetSceneTopLevel:&topLevel];
     if (!scene) {
         SLLog(@"[banner] no window scene");
         return;
@@ -807,16 +864,17 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         return;
     }
     _bannerKey = [key copy];
+    CGFloat level = MAX(10000.0, topLevel + 1.0);
     if (!_window || _window.windowScene != scene) {
         _window.hidden = YES;
         _window = nil;
         SLWindow *window = [[SLWindow alloc] initWithWindowScene:scene];
         window.frame = scene.coordinateSpace.bounds;
         window.backgroundColor = [UIColor clearColor];
-        window.windowLevel = 10000.0;
-        window.hidden = YES;
+        window.windowLevel = level;
         _window = window;
     }
+    _window.windowLevel = level;
 
     [_banner removeFromSuperview];
     _banner = nil;
@@ -830,7 +888,12 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
                                                           title:title
                                                            body:body
                                                           image:icon];
-    banner.dismissDelay = _delay;
+    // The card can be posted while the display is still off, a moment before the
+    // notification's own wake lights it up: hold it for the full delay counted from
+    // the moment the screen is on, so the card is never only a flash.
+    SLDeviceState presentState = SLReadDeviceState();
+    NSTimeInterval hold = _delay + (presentState.screenOn ? 0.0 : 2.0);
+    banner.dismissDelay = hold;
     banner.frame = _window.bounds;
     banner.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     banner.onDismiss = ^(BOOL byUser) {
@@ -839,22 +902,41 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     [_window addSubview:banner];
     _banner = banner;
     _window.hidden = NO;
+    // Setting the level again after unhiding re-inserts the window in its scene, which
+    // keeps it above a lock screen window that appeared in the meantime.
+    _window.windowLevel = level;
     [banner showAnimated];
 
-    SLLog(@"[banner] presented app=%@ bundle=%@ title=%@ body=%@ icon=%dx%d delay=%.1f",
+    SLLog(@"[banner] presented app=%@ bundle=%@ title=%@ body=%@ icon=%dx%d delay=%.1f hold=%.1f",
           name, bundleID, title, body,
-          (int)icon.size.width, (int)icon.size.height, _delay);
+          (int)icon.size.width, (int)icon.size.height, _delay, hold);
+    SLLog(@"[banner] window scene=%@ hidden=%d level=%.0f alpha=%.2f screen=%@ banner=%dx%d",
+          _window.windowScene.session.role ?: @"(none)", _window.hidden, _window.windowLevel,
+          _window.alpha, _window.screen ? @"yes" : @"nil",
+          (int)banner.bounds.size.width, (int)banner.bounds.size.height);
 
 #if SL_DEBUG_TRIGGER
     // Debug builds only, and only with the dump file present: whatever else SpringBoard
-    // put on the screen for this notification shows up here by window class and level.
+    // put on the screen for this notification shows up here by window class and level,
+    // scene by scene, so a card that is drawn but not seen can be explained.
     if ([[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/tmp/shortlookReborn.dump"]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            for (UIWindow *window in scene.windows) {
-                SLLog(@"[window] %@ level=%.0f hidden=%d alpha=%.2f %@",
-                      NSStringFromClass([window class]), window.windowLevel, window.hidden,
-                      window.alpha, NSStringFromCGRect(window.frame));
+            for (UIScene *sceneObject in [UIApplication sharedApplication].connectedScenes) {
+                if (![sceneObject isKindOfClass:[UIWindowScene class]]) {
+                    continue;
+                }
+                UIWindowScene *dumpScene = (UIWindowScene *)sceneObject;
+                SLLog(@"[scene] %@ role=%@ state=%ld windows=%lu",
+                      NSStringFromClass([dumpScene class]),
+                      dumpScene.session.role ?: @"(none)",
+                      (long)dumpScene.activationState,
+                      (unsigned long)dumpScene.windows.count);
+                for (UIWindow *window in dumpScene.windows) {
+                    SLLog(@"[window]   %@ level=%.0f hidden=%d alpha=%.2f key=%d %@",
+                          NSStringFromClass([window class]), window.windowLevel, window.hidden,
+                          window.alpha, (int)window.isKeyWindow, NSStringFromCGRect(window.frame));
+                }
             }
         });
     }

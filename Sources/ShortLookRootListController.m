@@ -19,17 +19,21 @@
 - (void)setPreferenceValue:(id)value specifier:(id)specifier;
 @end
 
-// PSListController implements the table delegate itself; the declaration only lets the
-// subclass hand the callback back to it.
-@interface PSListController (SLDisplayForwarding)
-- (void)tableView:(UITableView *)tableView
-    willDisplayCell:(UITableViewCell *)cell
-forRowAtIndexPath:(NSIndexPath *)indexPath;
-@end
-
 @interface PSSpecifier : NSObject
 - (id)propertyForKey:(NSString *)key;
 - (void)setProperty:(id)value forKey:(NSString *)key;
+@end
+
+// A cell drawn by this bundle rather than by Preferences: the private slider cell
+// ignores its specifier's range and shows no number, so the row carries its own
+// slider and its own seconds label.
+@interface PSTableCell : UITableViewCell
+- (instancetype)initWithStyle:(long)style
+              reuseIdentifier:(NSString *)reuseIdentifier
+                    specifier:(id)specifier;
+- (void)setSpecifier:(id)specifier;
+- (id)specifier;
+- (void)refreshCellContentsWithSpecifier:(id)specifier;
 @end
 
 #define SL_PREFS_DOMAIN CFSTR(APELIN_PACKAGE_ID)
@@ -38,9 +42,9 @@ forRowAtIndexPath:(NSIndexPath *)indexPath;
 
 #define SL_PREFS_LOG_PATH "/private/var/tmp/shortlookReborn.prefs.log"
 
-// The slider's range: two to twelve seconds, one second at a time.
+// The slider's range: two to ten seconds, one second at a time.
 static const double kSLDelayMin = 2.0;
-static const double kSLDelayMax = 12.0;
+static const double kSLDelayMax = 10.0;
 
 // Preferences keeps no log history we can read afterwards, so the pane explains
 // itself in a file while it loads.
@@ -71,19 +75,204 @@ static void SLPrefsLog(NSString *format, ...) {
     }
 }
 
-@interface ShortLookRootListController : PSListController
+static double SLStoredDelay(NSString *key, double fallback) {
+    if (![key isKindOfClass:[NSString class]] || key.length == 0) {
+        return fallback;
+    }
+    double value = fallback;
+    CFPropertyListRef stored = CFPreferencesCopyAppValue((__bridge CFStringRef)key, SL_PREFS_DOMAIN);
+    if (stored) {
+        if (CFGetTypeID(stored) == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)stored, kCFNumberDoubleType, &value);
+        }
+        CFRelease(stored);
+    }
+    // An older build could leave the slider's own 0...1 position behind; treat that as
+    // a position in seconds rather than as a one second delay.
+    if (value > 0.0 && value <= 1.0) {
+        value = kSLDelayMin + value * (kSLDelayMax - kSLDelayMin);
+    }
+    return MIN(kSLDelayMax, MAX(kSLDelayMin, round(value)));
+}
+
+static void SLStoreDelay(NSString *key, double value) {
+    if (![key isKindOfClass:[NSString class]] || key.length == 0) {
+        return;
+    }
+    double whole = MIN(kSLDelayMax, MAX(kSLDelayMin, round(value)));
+    CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)@(whole),
+                             SL_PREFS_DOMAIN);
+    CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
+    notify_post(SL_PREFS_NOTE);
+    SLPrefsLog(@"%@ = %.0f seconds", key, whole);
+}
+
+#pragma mark - delay slider cell
+
+@interface SLDelayCell : PSTableCell
 @end
 
-@interface ShortLookRootListController ()
-- (void)syncDelaySliderToValue:(double)value;
-- (void)refreshDelayValue;
+@implementation SLDelayCell {
+    UILabel *_nameLabel;
+    UILabel *_valueLabel;
+    UISlider *_slider;
+    id _specifier;
+    NSString *_prefKey;
+    double _rangeMin;
+    double _rangeMax;
+    double _fallback;
+    BOOL _settingValue;
+}
+
+- (instancetype)initWithStyle:(long)style
+              reuseIdentifier:(NSString *)reuseIdentifier
+                    specifier:(id)specifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier specifier:specifier];
+    if (self) {
+        [self sl_buildSubviews];
+        [self sl_applySpecifier:specifier];
+    }
+    return self;
+}
+
+- (void)sl_buildSubviews {
+    if (_slider) {
+        return;
+    }
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+    _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _nameLabel.text = @"停留时间";
+    _nameLabel.font = [UIFont systemFontOfSize:17.0];
+    _nameLabel.textColor = [UIColor labelColor];
+    [self.contentView addSubview:_nameLabel];
+
+    _valueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:15.0
+                                                        weight:UIFontWeightSemibold];
+    _valueLabel.textColor = [UIColor secondaryLabelColor];
+    _valueLabel.textAlignment = NSTextAlignmentRight;
+    _valueLabel.adjustsFontSizeToFitWidth = YES;
+    _valueLabel.minimumScaleFactor = 0.8;
+    [self.contentView addSubview:_valueLabel];
+
+    _slider = [[UISlider alloc] initWithFrame:CGRectZero];
+    _slider.continuous = YES;
+    [_slider addTarget:self
+                action:@selector(sliderMoved:)
+      forControlEvents:UIControlEventValueChanged];
+    [_slider addTarget:self
+                action:@selector(sliderLetGo:)
+      forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                       UIControlEventTouchCancel];
+    [self.contentView addSubview:_slider];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat width = self.contentView.bounds.size.width;
+    CGFloat height = self.contentView.bounds.size.height;
+    CGFloat inset = 16.0;
+    CGFloat valueWidth = 54.0;
+
+    _nameLabel.frame = CGRectMake(inset, 0.0, 86.0, height);
+    _valueLabel.frame = CGRectMake(width - inset - valueWidth, 0.0, valueWidth, height);
+
+    CGFloat sliderX = CGRectGetMaxX(_nameLabel.frame) + 12.0;
+    CGFloat sliderWidth = CGRectGetMinX(_valueLabel.frame) - 12.0 - sliderX;
+    _slider.frame = CGRectMake(sliderX, (height - 31.0) / 2.0, MAX(60.0, sliderWidth), 31.0);
+}
+
+- (void)setSpecifier:(id)specifier {
+    [super setSpecifier:specifier];
+    [self sl_applySpecifier:specifier];
+}
+
+- (void)refreshCellContentsWithSpecifier:(id)specifier {
+    [super refreshCellContentsWithSpecifier:specifier];
+    [self sl_applySpecifier:specifier];
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [self sl_reloadValue];
+}
+
+- (void)sl_applySpecifier:(id)specifier {
+    if (!specifier) {
+        return;
+    }
+    [self sl_buildSubviews];
+    _specifier = specifier;
+
+    id key = [(PSSpecifier *)specifier propertyForKey:@"key"];
+    _prefKey = [key isKindOfClass:[NSString class]] && [key length] ? key : @"dismissDelay";
+
+    id minimum = [(PSSpecifier *)specifier propertyForKey:@"minValue"];
+    id maximum = [(PSSpecifier *)specifier propertyForKey:@"maxValue"];
+    id fallback = [(PSSpecifier *)specifier propertyForKey:@"default"];
+    _rangeMin = [minimum isKindOfClass:[NSNumber class]] ? [minimum doubleValue] : kSLDelayMin;
+    _rangeMax = [maximum isKindOfClass:[NSNumber class]] ? [maximum doubleValue] : kSLDelayMax;
+    if (_rangeMax <= _rangeMin) {
+        _rangeMin = kSLDelayMin;
+        _rangeMax = kSLDelayMax;
+    }
+    _fallback = [fallback isKindOfClass:[NSNumber class]] ? [fallback doubleValue] : 6.0;
+
+    _settingValue = YES;
+    _slider.minimumValue = (float)_rangeMin;
+    _slider.maximumValue = (float)_rangeMax;
+    _settingValue = NO;
+
+    [self sl_reloadValue];
+}
+
+- (void)sl_reloadValue {
+    if (!_slider) {
+        return;
+    }
+    double value = SLStoredDelay(_prefKey, _fallback);
+    value = MIN(_rangeMax, MAX(_rangeMin, round(value)));
+    _settingValue = YES;
+    _slider.value = (float)value;
+    _settingValue = NO;
+    _valueLabel.text = [NSString stringWithFormat:@"%.0f 秒", value];
+}
+
+- (void)sliderMoved:(UISlider *)slider {
+    if (_settingValue) {
+        return;
+    }
+    // The thumb follows the finger, the number follows the thumb, whole seconds only.
+    double value = MIN(_rangeMax, MAX(_rangeMin, round([slider value])));
+    _valueLabel.text = [NSString stringWithFormat:@"%.0f 秒", value];
+}
+
+- (void)sliderLetGo:(UISlider *)slider {
+    if (_settingValue) {
+        return;
+    }
+    double value = MIN(_rangeMax, MAX(_rangeMin, round([slider value])));
+    _settingValue = YES;
+    slider.value = (float)value;
+    _settingValue = NO;
+    _valueLabel.text = [NSString stringWithFormat:@"%.0f 秒", value];
+    SLStoreDelay(_prefKey, value);
+}
+
+- (void)dealloc {
+    [_slider removeTarget:self action:NULL forControlEvents:UIControlEventAllEvents];
+}
+
+@end
+
+#pragma mark - root pane
+
+@interface ShortLookRootListController : PSListController
 @end
 
 @implementation ShortLookRootListController {
     NSArray *_loadedSpecifiers;
-    __weak UITableViewCell *_delayCell;
-    __weak UIButton *_delayValueButton;
-    BOOL _syncingSlider;
 }
 
 - (NSArray *)specifiers {
@@ -110,12 +299,10 @@ static void SLPrefsLog(NSString *format, ...) {
                    (unsigned long)_loadedSpecifiers.count);
         // PSListController also reads its private _specifiers directly, so store the
         // same array there whatever this subclass hands back.
-        if (_loadedSpecifiers.count && [self valueForKey:@"_specifiers"] == nil) {
-            @try {
-                [self setValue:_loadedSpecifiers forKey:@"_specifiers"];
-            } @catch (NSException *exception) {
-                SLPrefsLog(@"_specifiers store failed: %@", exception.reason);
-            }
+        @try {
+            [self setValue:_loadedSpecifiers forKey:@"_specifiers"];
+        } @catch (NSException *exception) {
+            SLPrefsLog(@"_specifiers store failed: %@", exception.reason);
         }
     }
     return _loadedSpecifiers;
@@ -145,185 +332,16 @@ static void SLPrefsLog(NSString *format, ...) {
     if (![key isKindOfClass:[NSString class]] || key.length == 0) {
         return;
     }
-    if (_syncingSlider) {
-        // Our own write back to the slider's thumb; nothing changed for the user.
-        return;
-    }
-    id stored = value;
-    if ([key isEqualToString:@"dismissDelay"] && [value isKindOfClass:[NSNumber class]]) {
-        double raw = [value doubleValue];
-        double number = raw;
-        // A slider may hand over its 0...1 position instead of the value itself.
-        if (raw > 0.0 && raw <= 1.0) {
-            number = kSLDelayMin + raw * (kSLDelayMax - kSLDelayMin);
-        } else if (raw < kSLDelayMin - 0.5) {
-            // PSListController also writes on its own — a fresh slider sends 0 while the
-            // pane loads. Storing that would quietly cut the delay to two seconds.
-            SLPrefsLog(@"dismissDelay ignored out-of-range write %@", value);
-            [self syncDelaySliderToValue:[self delayValue]];
-            return;
-        }
-        number = round(number);
-        if (number < kSLDelayMin) {
-            number = kSLDelayMin;
-        }
-        if (number > kSLDelayMax) {
-            number = kSLDelayMax;
-        }
-        stored = @(number);
-    }
-    CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)stored, SL_PREFS_DOMAIN);
-    CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
-    notify_post(SL_PREFS_NOTE);
-    SLPrefsLog(@"set %@ = %@", key, stored);
+    // The delay has a cell of its own that stores whole seconds; the value the
+    // framework reads from a slider is not a delay and is ignored here.
     if ([key isEqualToString:@"dismissDelay"]) {
-        // The slider hands over unrounded positions; put the thumb where the stored
-        // whole second is, so what the pane shows and what the tweak uses agree.
-        [self syncDelaySliderToValue:[stored doubleValue]];
-    }
-}
-
-/// Moves the slider's thumb onto the stored value without going through the setter
-/// again, and refreshes the seconds shown beside it.
-- (void)syncDelaySliderToValue:(double)value {
-    UITableViewCell *cell = _delayCell;
-    if (cell) {
-        id current = nil;
-        @try {
-            current = [cell valueForKey:@"value"];
-        } @catch (NSException *exception) {
-            current = nil;
-        }
-        BOOL differs = ![current isKindOfClass:[NSNumber class]] ||
-                       fabs([current doubleValue] - value) > 0.01;
-        if (differs) {
-            _syncingSlider = YES;
-            @try {
-                [cell setValue:@(value) forKey:@"value"];
-            } @catch (NSException *exception) {
-                SLPrefsLog(@"slider value update failed: %@", exception.reason);
-            }
-            _syncingSlider = NO;
-        }
-    }
-    [self refreshDelayValue];
-}
-
-#pragma mark - delay slider
-
-- (double)delayValue {
-    double value = 6.0;
-    CFPropertyListRef stored = CFPreferencesCopyAppValue(CFSTR("dismissDelay"), SL_PREFS_DOMAIN);
-    if (stored) {
-        if (CFGetTypeID(stored) == CFNumberGetTypeID()) {
-            CFNumberGetValue((CFNumberRef)stored, kCFNumberDoubleType, &value);
-        }
-        CFRelease(stored);
-    }
-    if (value > 0.0 && value <= 1.0) {
-        value = kSLDelayMin + value * (kSLDelayMax - kSLDelayMin);
-    }
-    if (value < kSLDelayMin) {
-        value = kSLDelayMin;
-    }
-    if (value > kSLDelayMax) {
-        value = kSLDelayMax;
-    }
-    return value;
-}
-
-- (void)refreshDelayValue {
-    UITableViewCell *cell = _delayCell;
-    if (!cell) {
         return;
     }
-    UIButton *button = (UIButton *)cell.accessoryView;
-    if (![button isKindOfClass:[UIButton class]]) {
-        return;
-    }
-    _delayValueButton = button;
-    [button setTitle:[NSString stringWithFormat:@"%.0f 秒", [self delayValue]]
-            forState:UIControlStateNormal];
-}
-
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self refreshDelayValue];
-}
-
-- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell
-forRowAtIndexPath:(NSIndexPath *)indexPath {
-    static SEL displaySelector = NULL;
-    if (!displaySelector) {
-        displaySelector = NSSelectorFromString(@"tableView:willDisplayCell:forRowAtIndexPath:");
-    }
-    if ([PSListController instancesRespondToSelector:displaySelector]) {
-        [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath];
-    }
-    if (![NSStringFromClass([cell class]) containsString:@"Slider"]) {
-        return;
-    }
-    _delayCell = cell;
-    UIButton *button = (UIButton *)cell.accessoryView;
-    if (![button isKindOfClass:[UIButton class]]) {
-        button = [UIButton buttonWithType:UIButtonTypeSystem];
-        button.titleLabel.font = [UIFont monospacedDigitSystemFontOfSize:15.0
-                                                                weight:UIFontWeightSemibold];
-        [button setTitleColor:[UIColor secondaryLabelColor] forState:UIControlStateNormal];
-        [button addTarget:self
-                   action:@selector(editDelayValue:)
-         forControlEvents:UIControlEventTouchUpInside];
-        UILongPressGestureRecognizer *press =
-            [[UILongPressGestureRecognizer alloc] initWithTarget:self
-                                                          action:@selector(editDelayValue:)];
-        press.minimumPressDuration = 0.35;
-        [button addGestureRecognizer:press];
-        cell.accessoryView = button;
-    }
-    _delayValueButton = button;
-    [self refreshDelayValue];
-}
-
-- (void)editDelayValue:(id)sender {
-    (void)sender;
-    double current = [self delayValue];
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"停留时间"
-                                            message:@"横幅停留多少秒后自动消失（2–12 秒）"
-                                     preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.keyboardType = UIKeyboardTypeNumberPad;
-        textField.textAlignment = NSTextAlignmentCenter;
-        textField.text = [NSString stringWithFormat:@"%.0f", current];
-    }];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"确定"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        (void)action;
-        double typed = alert.textFields.firstObject.text.doubleValue;
-        if (typed < kSLDelayMin) {
-            typed = kSLDelayMin;
-        }
-        if (typed > kSLDelayMax) {
-            typed = kSLDelayMax;
-        }
-        [weakSelf applyDelayValue:typed];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)applyDelayValue:(double)value {
-    CFPreferencesSetAppValue(CFSTR("dismissDelay"),
-                             (__bridge CFPropertyListRef)@(value),
+    CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)value,
                              SL_PREFS_DOMAIN);
     CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
     notify_post(SL_PREFS_NOTE);
-    SLPrefsLog(@"dismissDelay typed as %.0f", value);
-    [self syncDelaySliderToValue:value];
+    SLPrefsLog(@"set %@ = %@", key, value);
 }
 
 - (void)previewBanner:(id)sender {
