@@ -37,8 +37,11 @@ iOS 17.1.1 / roothide 上的 ShortLook 风格通知横幅：设备熄屏/锁屏�
   `CFPreferences` 读，并监听 `<包 id>/changed`。
   - 只在“睡着”时显示：`SLReadDeviceState()` 一次读 `SBBacklightController.screenIsOn`、
     `SBLockScreenManager.isUILocked` 与 `isLockScreenVisible`、`SBLockStateAggregator.lockState`
-    （`objc_msgSend` 调私有类），背光灭或任一信号显示锁屏即算睡着；presenter 每秒后台采样一次，
-    因为真实通知可能先把屏幕点亮，实时状态已经变成“醒着”，所以 6 秒内的采样也作数。
+    （`objc_msgSend` 调私有类），背光灭或任一信号显示锁屏即算睡着。真实通知会先把屏幕点亮，
+    到了挂钩处实时状态已经变成“醒着”，所以另外记两个时刻：最后一次看到睡着的时刻（由
+    `com.apple.springboard.hasBlankedScreen` / `lockstate` 两条 Darwin 通知和 0.5 秒定时器更新，
+    熄屏时定时器会被系统拖慢，靠通知才准）和最后一次“熄屏→点亮”的时刻；8 秒内有睡眠采样、
+    或 12 秒内刚被点亮，都按睡着处理。
     解锁使用中交回系统横幅。
   - 图标：`+[UIImage _applicationIconImageForBundleIdentifier:format:scale:]` 逐个试
     format 0…12 取最大者，`format=11` 才是 176pt 大图（2/10 只有 64pt），结果按 bundle 缓存。
@@ -68,4 +71,7 @@ iOS 17.1.1 / roothide 上的 ShortLook 风格通知横幅：设备熄屏/锁屏�
   只返回自己的数组会得到空白页。
 - 设置行图标：`bash apelin/make-icon.sh Resources` 生成 `icon.png`/`@2x`/`@3x`（29pt，纯 bash
   手写 PNG：未压缩 zlib 块 + CRC32/adler32）。设备上没有 awk，也没有能跑起来的自编译程序。
+  生成后用 `bash apelin/check-icon.sh Resources` 校验并打印像素预览——PNG 坏掉时设置里只表现为
+  空白行，看不出是图标没解码（当初就是把 zlib 块长度写成了十进制文本，而且不能用
+  `printf -v _`：bash 每条命令后都会把 `_` 重置成最后一个参数）。
 - 已知取舍：暂时不压制系统小横幅（我们的窗口在它上面盖住），也不读取联系人头像。

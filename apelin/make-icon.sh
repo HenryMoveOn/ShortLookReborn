@@ -86,13 +86,15 @@ make_icon() {
   crc_init
   crc_text 'IDAT'
   # zlib stream: no compression, one stored block, adler32 at the end.
+  # (Not `printf -v _`: bash resets `_` to the last argument after every command,
+  # which wrote the length as decimal text and left the PNG unreadable.)
   printf '\x78\x01\x01' >>"$out"
   crc_byte 0x78; crc_byte 0x01; crc_byte 0x01
-  printf -v _ '\\%03o\\%03o' $((raw_len & 255)) $(((raw_len >> 8) & 255))
-  printf '%b' "$_" >>"$out"
+  printf -v hdr '\\%03o\\%03o' $((raw_len & 255)) $(((raw_len >> 8) & 255))
+  printf '%b' "$hdr" >>"$out"
   crc_byte $((raw_len & 255)); crc_byte $(((raw_len >> 8) & 255))
-  printf -v _ '\\%03o\\%03o' $((~raw_len & 255)) $(((~raw_len >> 8) & 255))
-  printf '%b' "$_" >>"$out"
+  printf -v hdr '\\%03o\\%03o' $((~raw_len & 255)) $(((~raw_len >> 8) & 255))
+  printf '%b' "$hdr" >>"$out"
   crc_byte $((~raw_len & 255)); crc_byte $(((~raw_len >> 8) & 255))
 
   local a=1 b=0 x y v px esc row

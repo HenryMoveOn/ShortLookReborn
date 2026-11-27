@@ -571,11 +571,14 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     SLBannerView *_banner;
     BOOL _enabled;
     NSTimeInterval _delay;
-    // Sampled every second: a notification that arrives while the phone is asleep can
+    // Sampled twice a second: a notification that arrives while the phone is asleep can
     // wake the display before the banner is posted, so the state a moment earlier is
-    // the one that tells whether the phone was asleep.
-    BOOL _lastAsleep;
-    CFAbsoluteTime _lastSampleTime;
+    // the one that tells whether the phone was asleep. The time of the last sample
+    // that saw the device asleep is what the check uses, so one awake sample in
+    // between (the screen lit by the notification itself) does not lose it.
+    CFAbsoluteTime _lastAsleepTime;
+    CFAbsoluteTime _wokeTime;
+    BOOL _blanked;
     NSTimer *_stateTimer;
 }
 
@@ -595,11 +598,49 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         _delay = 6.0;
         [self reloadSettings];
 
-        _lastSampleTime = 0.0;
-        _stateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        _lastAsleepTime = 0.0;
+        _wokeTime = 0.0;
+        _blanked = SLStateIsAsleep(SLReadDeviceState());
+        // Timers on SpringBoard's main run loop slow down badly while the display is
+        // off, so the state changes come from Darwin notifications, which arrive on
+        // time: the screen blanking and the lock state.
+        int blankToken = 0;
+        notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &blankToken,
+                                 dispatch_get_main_queue(), ^(int registrationToken) {
+            uint64_t value = 0;
+            notify_get_state(registrationToken, &value);
+            SLDeviceState state = SLReadDeviceState();
+            BOOL asleep = SLStateIsAsleep(state);
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (asleep) {
+                _lastAsleepTime = now;
+                _blanked = YES;
+            } else if (_blanked) {
+                //A wake: a notification, Face ID or the user, a moment before the
+                // banner is posted, is taken as sleep for a short while.
+                _blanked = NO;
+                _wokeTime = now;
+            }
+            SLLog(@"[state] blankedScreen=%llu asleep=%d screenOn=%d", value, (int)asleep, state.screenOn);
+        });
+        int lockToken = 0;
+        notify_register_dispatch("com.apple.springboard.lockstate", &lockToken,
+                                 dispatch_get_main_queue(), ^(int registrationToken) {
+            uint64_t value = 0;
+            notify_get_state(registrationToken, &value);
+            SLDeviceState state = SLReadDeviceState();
+            BOOL asleep = SLStateIsAsleep(state);
+            if (asleep) {
+                _lastAsleepTime = CFAbsoluteTimeGetCurrent();
+            }
+            SLLog(@"[state] lockstate=%llu asleep=%d", value, (int)asleep);
+        });
+
+        _stateTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
             (void)timer;
-            _lastAsleep = SLStateIsAsleep(SLReadDeviceState());
-            _lastSampleTime = CFAbsoluteTimeGetCurrent();
+            if (SLStateIsAsleep(SLReadDeviceState())) {
+                _lastAsleepTime = CFAbsoluteTimeGetCurrent();
+            }
         }];
 
         __weak typeof(self) weakSelf = self;
@@ -694,12 +735,20 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         SLDeviceState state = SLReadDeviceState();
         BOOL asleepNow = SLStateIsAsleep(state);
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        CFAbsoluteTime age = _lastSampleTime > 0.0 ? now - _lastSampleTime : 999.0;
-        BOOL asleepRecently = _lastAsleep && age < 6.0;
-        SLLogDeviceState(asleepNow ? @"asleep now" : (asleepRecently ? @"awake now, asleep a moment ago" : @"awake"), state);
-        if (!asleepNow && !asleepRecently) {
-            SLLog(@"[banner] skipped, screen in use (sample age=%.1fs)", age);
+        CFAbsoluteTime age = _lastAsleepTime > 0.0 ? now - _lastAsleepTime : 999.0;
+        CFAbsoluteTime wakeAge = _wokeTime > 0.0 ? now - _wokeTime : 999.0;
+        // Generous window: the notification's own screen wake, and SpringBoard's
+        // pipeline, can both come seconds before the banner is posted here.
+        BOOL asleepRecently = age < 8.0;
+        BOOL wokeRecently = wakeAge < 12.0;
+        SLLogDeviceState(asleepNow ? @"asleep now" : (asleepRecently ? @"awake now, asleep a moment ago" : (wokeRecently ? @"awake now, woke a moment ago" : @"awake")), state);
+        if (!asleepNow && !asleepRecently && !wokeRecently) {
+            SLLog(@"[banner] skipped, screen in use (last asleep %.1fs ago)", age);
             return;
+        }
+        if (!asleepNow) {
+            SLLog(@"[banner] screen lit %.1fs after waking, treating as asleep",
+                  asleepRecently ? age : wakeAge);
         }
     }
     dispatch_async(dispatch_get_main_queue(), ^{

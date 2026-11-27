@@ -24,6 +24,14 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>headerText</key>
+			<string>横幅显示时长</string>
+			<key>footerText</key>
+			<string>「停留时间」是横幅出现后自动消失前停留的秒数，拖动滑条可在 2 到 12 秒之间调整，松手即生效。想提前关掉时，轻点横幅或向上滑动即可。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSSliderCell</string>
 			<key>label</key>
 			<string>停留时间（秒）</string>
