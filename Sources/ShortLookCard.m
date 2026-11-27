@@ -584,6 +584,7 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
 @implementation SLBannerPresenter {
     UIWindow *_window;
     SLBannerView *_banner;
+    NSString *_bannerKey;
     BOOL _enabled;
     NSTimeInterval _delay;
     // Sampled twice a second: a notification that arrives while the phone is asleep can
@@ -719,7 +720,7 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     if (delay > 0.0 && delay <= 1.0) {
         delay = 2.0 + delay * 10.0;
     }
-    _delay = MIN(30.0, MAX(1.0, delay));
+    _delay = MIN(12.0, MAX(2.0, round(delay)));
 }
 
 - (BOOL)isEnabled {
@@ -800,6 +801,12 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
         SLLog(@"[banner] no window scene");
         return;
     }
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@", bundleID ?: @"", title ?: @"", body ?: @""];
+    if (_banner && [_bannerKey isEqualToString:key]) {
+        SLLog(@"[banner] duplicate ignored, the same card is up");
+        return;
+    }
+    _bannerKey = [key copy];
     if (!_window || _window.windowScene != scene) {
         _window.hidden = YES;
         _window = nil;
@@ -837,11 +844,27 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     SLLog(@"[banner] presented app=%@ bundle=%@ title=%@ body=%@ icon=%dx%d delay=%.1f",
           name, bundleID, title, body,
           (int)icon.size.width, (int)icon.size.height, _delay);
+
+#if SL_DEBUG_TRIGGER
+    // Debug builds only, and only with the dump file present: whatever else SpringBoard
+    // put on the screen for this notification shows up here by window class and level.
+    if ([[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/tmp/shortlookReborn.dump"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            for (UIWindow *window in scene.windows) {
+                SLLog(@"[window] %@ level=%.0f hidden=%d alpha=%.2f %@",
+                      NSStringFromClass([window class]), window.windowLevel, window.hidden,
+                      window.alpha, NSStringFromCGRect(window.frame));
+            }
+        });
+    }
+#endif
 }
 
 - (void)teardownBannerByUser:(BOOL)byUser {
     [_banner removeFromSuperview];
     _banner = nil;
+    _bannerKey = nil;
     _window.hidden = YES;
     SLLog(@"[banner] dismissed (byUser=%d)", byUser);
 }
@@ -853,6 +876,7 @@ static UILabel *SLMakeLabel(NSString *text, UIFont *font, UIColor *color, NSUInt
     }
     [_banner removeFromSuperview];
     _banner = nil;
+    _bannerKey = nil;
     _window.hidden = YES;
     SLLog(@"[banner] removed, the screen went off");
 }

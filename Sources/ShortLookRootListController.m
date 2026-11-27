@@ -38,6 +38,10 @@ forRowAtIndexPath:(NSIndexPath *)indexPath;
 
 #define SL_PREFS_LOG_PATH "/private/var/tmp/shortlookReborn.prefs.log"
 
+// The slider's range: two to twelve seconds, one second at a time.
+static const double kSLDelayMin = 2.0;
+static const double kSLDelayMax = 12.0;
+
 // Preferences keeps no log history we can read afterwards, so the pane explains
 // itself in a file while it loads.
 static void SLPrefsLog(NSString *format, ...) {
@@ -70,10 +74,16 @@ static void SLPrefsLog(NSString *format, ...) {
 @interface ShortLookRootListController : PSListController
 @end
 
+@interface ShortLookRootListController ()
+- (void)syncDelaySliderToValue:(double)value;
+- (void)refreshDelayValue;
+@end
+
 @implementation ShortLookRootListController {
     NSArray *_loadedSpecifiers;
     __weak UITableViewCell *_delayCell;
     __weak UIButton *_delayValueButton;
+    BOOL _syncingSlider;
 }
 
 - (NSArray *)specifiers {
@@ -135,27 +145,71 @@ static void SLPrefsLog(NSString *format, ...) {
     if (![key isKindOfClass:[NSString class]] || key.length == 0) {
         return;
     }
+    if (_syncingSlider) {
+        // Our own write back to the slider's thumb; nothing changed for the user.
+        return;
+    }
     id stored = value;
     if ([key isEqualToString:@"dismissDelay"] && [value isKindOfClass:[NSNumber class]]) {
-        double number = [value doubleValue];
+        double raw = [value doubleValue];
+        double number = raw;
         // A slider may hand over its 0...1 position instead of the value itself.
-        if (number > 0.0 && number <= 1.0) {
-            stored = @(2.0 + number * 10.0);
+        if (raw > 0.0 && raw <= 1.0) {
+            number = kSLDelayMin + raw * (kSLDelayMax - kSLDelayMin);
+        } else if (raw < kSLDelayMin - 0.5) {
+            // PSListController also writes on its own — a fresh slider sends 0 while the
+            // pane loads. Storing that would quietly cut the delay to two seconds.
+            SLPrefsLog(@"dismissDelay ignored out-of-range write %@", value);
+            [self syncDelaySliderToValue:[self delayValue]];
+            return;
         }
+        number = round(number);
+        if (number < kSLDelayMin) {
+            number = kSLDelayMin;
+        }
+        if (number > kSLDelayMax) {
+            number = kSLDelayMax;
+        }
+        stored = @(number);
     }
     CFPreferencesSetAppValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)stored, SL_PREFS_DOMAIN);
     CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
     notify_post(SL_PREFS_NOTE);
     SLPrefsLog(@"set %@ = %@", key, stored);
     if ([key isEqualToString:@"dismissDelay"]) {
-        [self refreshDelayValue];
+        // The slider hands over unrounded positions; put the thumb where the stored
+        // whole second is, so what the pane shows and what the tweak uses agree.
+        [self syncDelaySliderToValue:[stored doubleValue]];
     }
 }
 
-#pragma mark - delay slider
+/// Moves the slider's thumb onto the stored value without going through the setter
+/// again, and refreshes the seconds shown beside it.
+- (void)syncDelaySliderToValue:(double)value {
+    UITableViewCell *cell = _delayCell;
+    if (cell) {
+        id current = nil;
+        @try {
+            current = [cell valueForKey:@"value"];
+        } @catch (NSException *exception) {
+            current = nil;
+        }
+        BOOL differs = ![current isKindOfClass:[NSNumber class]] ||
+                       fabs([current doubleValue] - value) > 0.01;
+        if (differs) {
+            _syncingSlider = YES;
+            @try {
+                [cell setValue:@(value) forKey:@"value"];
+            } @catch (NSException *exception) {
+                SLPrefsLog(@"slider value update failed: %@", exception.reason);
+            }
+            _syncingSlider = NO;
+        }
+    }
+    [self refreshDelayValue];
+}
 
-static const double kSLDelayMin = 2.0;
-static const double kSLDelayMax = 12.0;
+#pragma mark - delay slider
 
 - (double)delayValue {
     double value = 6.0;
@@ -269,15 +323,7 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     CFPreferencesAppSynchronize(SL_PREFS_DOMAIN);
     notify_post(SL_PREFS_NOTE);
     SLPrefsLog(@"dismissDelay typed as %.0f", value);
-    UITableViewCell *cell = _delayCell;
-    if (cell) {
-        @try {
-            [cell setValue:@(value) forKey:@"value"];
-        } @catch (NSException *exception) {
-            SLPrefsLog(@"slider value update failed: %@", exception.reason);
-        }
-    }
-    [self refreshDelayValue];
+    [self syncDelaySliderToValue:value];
 }
 
 - (void)previewBanner:(id)sender {

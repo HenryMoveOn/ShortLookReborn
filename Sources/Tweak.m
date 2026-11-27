@@ -108,18 +108,32 @@ static BOOL SLObjectLooksLikeRequest(id object) {
 
 #pragma mark - presentation
 
-static void SLPresentForRequest(id request) {
-    NSString *identifier = SLStringForSelector(request, @"notificationIdentifier")
-        ?: [NSString stringWithFormat:@"%p", request];
-    static NSString *lastKey;
-    static NSTimeInterval lastTime;
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (lastKey && [lastKey isEqualToString:identifier] && (now - lastTime) < 2.0) {
-        return;
+// One notification travels through several lists before it is shown, and its
+// identifier is not always the same object by then. The key is what the user sees
+// on the card, so the same notification can only reach the card once.
+static BOOL SLRecentlyPresented(NSString *key) {
+    if (key.length == 0) {
+        return NO;
     }
-    lastKey = [identifier copy];
-    lastTime = now;
+    static NSMutableDictionary<NSString *, NSNumber *> *recent;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ recent = [NSMutableDictionary dictionary]; });
 
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    for (NSString *existing in [recent allKeys]) {
+        if (now - recent[existing].doubleValue > 6.0) {
+            [recent removeObjectForKey:existing];
+        }
+    }
+    NSNumber *last = recent[key];
+    if (last && (now - last.doubleValue) < 4.0) {
+        return YES;
+    }
+    recent[key] = @(now);
+    return NO;
+}
+
+static void SLPresentForRequest(id request, SEL selector, Class senderClass) {
     id content = SLObjectForSelector(request, @"content");
 
     NSString *bundleID = SLStringForSelector(request, @"bundleIdentifier")
@@ -142,7 +156,15 @@ static void SLPresentForRequest(id request) {
         SLLog(@"[hook] request without text, ignored (bundle=%@)", bundleID);
         return;
     }
-    SLLog(@"[hook] presenting %@ / %@", bundleID, title);
+
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@", bundleID ?: @"", title ?: @"", body ?: @""];
+    if (SLRecentlyPresented(key)) {
+        SLLog(@"[hook] duplicate ignored (%@) %@ / %@", NSStringFromSelector(selector), bundleID, title);
+        return;
+    }
+
+    SLLog(@"[hook] presenting via %@ %@ / %@", NSStringFromClass(senderClass),
+          bundleID, title);
     [[SLBannerPresenter shared] presentWithBundleID:bundleID appName:appName title:title body:body];
 }
 
@@ -158,7 +180,7 @@ static void SLHandleHookCall(id self, SEL selector, int count, id __unsafe_unret
         if (SLObjectLooksLikeRequest(arguments[index])) {
             id request = arguments[index];
             dispatch_async(dispatch_get_main_queue(), ^{
-                SLPresentForRequest(request);
+                SLPresentForRequest(request, selector, object_getClass(self));
             });
             return;
         }
@@ -257,14 +279,16 @@ static IMP SLHookFunctionForArgumentCount(int count) {
 
 #pragma mark - discovery
 
-// Only the two selectors that are known to carry a notification request on the lock
-// screen. Hooking by verb ("insert", "clear", "remove") was what let a preload helper
-// get the trampoline installed twice on one inheritance chain.
+// The selectors that carry a notification request to something that shows it. The scan
+// below runs them against every class's own method list, because the pass that puts a
+// notification on the lock screen is not the banner destination used when unlocked.
 static BOOL SLSelectorLooksPresentational(NSString *selectorName) {
     static NSSet<NSString *> *wanted;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         wanted = [NSSet setWithArray:@[@"postNotificationRequest:",
+                                       @"postNotificationRequests:",
+                                       @"presentNotificationRequest:",
                                        @"presentModalBannerAndExpandForNotificationRequest:"]];
     });
     return [wanted containsObject:selectorName];
@@ -297,30 +321,53 @@ static int SLObjectArgumentCount(Method method) {
     return (int)(total - 2);
 }
 
-// The class that really implements the selector, which is the one to hook: hooking a
-// subclass that merely inherits it makes MSHookMessageEx hand back the superclass's
-// (already hooked) IMP as "original", and that IMP is our own trampoline.
-static Class SLImplementingClass(Class target, SEL selector) {
-    for (Class cursor = target; cursor; cursor = class_getSuperclass(cursor)) {
-        unsigned int count = 0;
-        Method *methods = class_copyMethodList(cursor, &count);
-        BOOL found = NO;
-        for (unsigned int index = 0; methods && index < count; index++) {
-            if (method_getName(methods[index]) == selector) {
-                found = YES;
-                break;
+#if SL_DEBUG_TRIGGER
+/// Debug builds only: which SpringBoard classes could show the system banner, and the
+/// methods that would show it. Printed once at launch so the system banner can be found
+/// and suppressed by name instead of by guesswork.
+static void SLDumpBannerClasses(void) {
+    unsigned int classCount = 0;
+    Class *classes = objc_copyClassList(&classCount);
+    if (!classes) {
+        return;
+    }
+    int lines = 0;
+    for (unsigned int index = 0; index < classCount && lines < 400; index++) {
+        Class cls = classes[index];
+        if (!cls || class_isMetaClass(cls)) {
+            continue;
+        }
+        NSString *name = NSStringFromClass(cls);
+        BOOL candidate = [name containsString:@"Banner"] ||
+                         [name containsString:@"NotificationPresenter"] ||
+                         [name containsString:@"AlertQueue"];
+        if (!candidate) {
+            continue;
+        }
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        for (unsigned int methodIndex = 0; methods && methodIndex < methodCount && lines < 400; methodIndex++) {
+            NSString *selectorName = NSStringFromSelector(method_getName(methods[methodIndex]));
+            BOOL interesting = [selectorName containsString:@"present"] ||
+                               [selectorName containsString:@"post"] ||
+                               [selectorName containsString:@"show"] ||
+                               [selectorName containsString:@"insert"];
+            if (!interesting) {
+                continue;
             }
+            SLLog(@"[dump] %@ %@", name, selectorName);
+            lines++;
         }
         if (methods) {
             free(methods);
         }
-        if (found) {
-            return cursor;
-        }
     }
-    return Nil;
+    free(classes);
 }
+#endif
 
+// The class that implements the selector is the one to hook: a subclass that merely
+// inherits it hands back the superclass's (already hooked) IMP as "original".
 static BOOL SLSelectorHooked(Class cls, SEL selector) {
     for (int index = 0; index < gHookCount; index++) {
         if (gHooks[index].cls == cls && gHooks[index].selector == selector) {
@@ -331,6 +378,19 @@ static BOOL SLSelectorHooked(Class cls, SEL selector) {
 }
 
 static void SLInstallHooks(void) {
+    SLHookMessageExFunction hookMessageEx = SLHookMessageExPointer();
+    if (!hookMessageEx) {
+        SLLog(@"[hook] MSHookMessageEx unavailable");
+        return;
+    }
+#if SL_DEBUG_TRIGGER
+    // Only when asked for with a file: the list is long, and a launch that does not
+    // need it should leave the log readable.
+    if ([[NSFileManager defaultManager] fileExistsAtPath:@"/private/var/tmp/shortlookReborn.dump"]) {
+        SLDumpBannerClasses();
+    }
+#endif
+
     unsigned int classCount = 0;
     Class *classes = objc_copyClassList(&classCount);
     if (!classes) {
@@ -338,97 +398,28 @@ static void SLInstallHooks(void) {
         return;
     }
 
-    NSMutableArray<NSArray *> *candidates = [NSMutableArray array];
+    int hooked = 0;
     for (unsigned int index = 0; index < classCount; index++) {
-        const char *rawName = class_getName(classes[index]);
-        if (!rawName) {
+        Class cls = classes[index];
+        if (!cls || class_isMetaClass(cls)) {
             continue;
         }
-        NSString *name = @(rawName);
-        int priority = 99;
-        if ([name containsString:@"NotificationBannerDestination"]) {
-            priority = 0;
-        } else if ([name containsString:@"BannerDestination"]) {
-            priority = 1;
-        } else if ([name containsString:@"NotificationDestination"]) {
-            priority = 2;
-        } else if ([name containsString:@"BannerManager"]) {
-            priority = 3;
-        }
-        if (priority == 99) {
-            continue;
-        }
-        [candidates addObject:@[@(priority), name]];
-    }
-    free(classes);
-
-    [candidates sortUsingComparator:^NSComparisonResult(NSArray *left, NSArray *right) {
-        return [left[0] compare:right[0]];
-    }];
-    NSMutableString *summary = [NSMutableString string];
-    for (NSArray *candidate in candidates) {
-        [summary appendFormat:@"%@(%@) ", candidate[1], candidate[0]];
-    }
-    SLLog(@"[hook] candidates: %@", summary);
-
-    SLHookMessageExFunction hookMessageEx = SLHookMessageExPointer();
-    if (!hookMessageEx) {
-        SLLog(@"[hook] MSHookMessageEx unavailable");
-        return;
-    }
-
-    for (NSArray *candidate in candidates) {
-        Class target = NSClassFromString(candidate[1]);
-        if (!target) {
-            continue;
-        }
-
-        NSMutableArray<NSString *> *names = [NSMutableArray array];
-        Class cursor = target;
-        for (int depth = 0; cursor && depth < 4; depth++) {
-            unsigned int methodCount = 0;
-            Method *methods = class_copyMethodList(cursor, &methodCount);
-            for (unsigned int index = 0; methods && index < methodCount; index++) {
-                NSString *selectorName = NSStringFromSelector(method_getName(methods[index]));
-                if (!SLSelectorLooksPresentational(selectorName)) {
-                    continue;
-                }
-                if (![names containsObject:selectorName]) {
-                    [names addObject:selectorName];
-                }
-            }
-            if (methods) {
-                free(methods);
-            }
-            cursor = class_getSuperclass(cursor);
-        }
-        if (names.count == 0) {
-            continue;
-        }
-        [names sortUsingComparator:^NSComparisonResult(NSString *left, NSString *right) {
-            BOOL leftExact = [left isEqualToString:@"postNotificationRequest:"];
-            BOOL rightExact = [right isEqualToString:@"postNotificationRequest:"];
-            if (leftExact != rightExact) {
-                return leftExact ? NSOrderedAscending : NSOrderedDescending;
-            }
-            return [left compare:right];
-        }];
-
-        int hooked = 0;
-        for (NSString *selectorName in names) {
-            SEL selector = NSSelectorFromString(selectorName);
-            Class owner = SLImplementingClass(target, selector);
-            if (!owner) {
+        // Only the class's own method list: a method it merely inherits belongs to
+        // another class, and replacing it here would hand back that class's hooked IMP
+        // as "original" — the trampoline calling itself.
+        unsigned int methodCount = 0;
+        Method *methods = class_copyMethodList(cls, &methodCount);
+        for (unsigned int methodIndex = 0; methods && methodIndex < methodCount; methodIndex++) {
+            NSString *selectorName = NSStringFromSelector(method_getName(methods[methodIndex]));
+            if (!SLSelectorLooksPresentational(selectorName)) {
                 continue;
             }
-            if (SLSelectorHooked(owner, selector)) {
+            SEL selector = method_getName(methods[methodIndex]);
+            if (SLSelectorHooked(cls, selector)) {
                 continue;
             }
-            Method method = class_getInstanceMethod(owner, selector);
-            int argumentCount = SLObjectArgumentCount(method);
+            int argumentCount = SLObjectArgumentCount(methods[methodIndex]);
             if (argumentCount < 1) {
-                SLLog(@"[hook] skipped %@ on %@ (%d)", selectorName, NSStringFromClass(owner),
-                      argumentCount);
                 continue;
             }
             IMP hookFunction = SLHookFunctionForArgumentCount(argumentCount);
@@ -436,12 +427,13 @@ static void SLInstallHooks(void) {
                 continue;
             }
             IMP original = NULL;
-            hookMessageEx(owner, selector, hookFunction, &original);
+            hookMessageEx(cls, selector, hookFunction, &original);
             if (!original || SLIMPIsOneOfOurHooks(original)) {
-                SLLog(@"[hook] refused %@ on %@ (original=%p)", selectorName,
-                      NSStringFromClass(owner), original);
+                SLLog(@"[hook] refused %@ %@ (original=%p)", NSStringFromClass(cls), selectorName,
+                      original);
                 if (original) {
-                    class_replaceMethod(owner, selector, original, method_getTypeEncoding(method));
+                    class_replaceMethod(cls, selector, original,
+                                        method_getTypeEncoding(methods[methodIndex]));
                 }
                 continue;
             }
@@ -449,21 +441,24 @@ static void SLInstallHooks(void) {
                 SLLog(@"[hook] table full");
                 break;
             }
-            gHooks[gHookCount].cls = owner;
+            gHooks[gHookCount].cls = cls;
             gHooks[gHookCount].selector = selector;
             gHooks[gHookCount].original = original;
             gHookCount++;
             hooked++;
-            SLLog(@"[hook] hooked %@ %@ argc=%d", NSStringFromClass(owner), selectorName,
+            SLLog(@"[hook] hooked %@ %@ argc=%d", NSStringFromClass(cls), selectorName,
                   argumentCount);
         }
-        if (hooked > 0) {
-            return;
+        if (methods) {
+            free(methods);
+        }
+        if (gHookCount >= 96) {
+            break;
         }
     }
-    SLLog(@"[hook] no presentation method hooked");
+    free(classes);
+    SLLog(@"[hook] %d delivery methods hooked", hooked);
 }
-
 #pragma mark - entry point
 
 __attribute__((constructor, visibility("default"))) static void ShortLookRebornInit(void) {
