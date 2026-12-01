@@ -331,13 +331,16 @@ static UIImage *SLIconForBundle(NSString *bundleID) {
         self.layer.cornerRadius = 24;
         self.layer.cornerCurve = kCACornerCurveContinuous;
         self.clipsToBounds = YES;
-        self.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+        // No box behind the icon: the app's own icon is the whole picture, on the black
+        // of the card, so nothing is drawn around it.
+        self.backgroundColor = [UIColor clearColor];
 
         _gradient = [CAGradientLayer layer];
         _gradient.colors = @[(id)[UIColor colorWithRed:0.28 green:0.44 blue:0.95 alpha:1.0].CGColor,
                              (id)[UIColor colorWithRed:0.58 green:0.30 blue:0.92 alpha:1.0].CGColor];
         _gradient.startPoint = CGPointMake(0.0, 0.0);
         _gradient.endPoint = CGPointMake(1.0, 1.0);
+        _gradient.hidden = YES;
         [self.layer addSublayer:_gradient];
 
         _imageView = [[UIImageView alloc] initWithFrame:CGRectZero];
@@ -632,6 +635,45 @@ static id SLBacklightController(void) {
     return SLSharedInstance(@"SBBacklightController");
 }
 
+/// Whether a call is ringing, being answered or being talked on. While one is, the display
+/// is not this tweak's to touch: a card or its black sheet would sit over the call screen,
+/// and a side button press silences a ringtone.
+static BOOL SLDeviceIsInACall(void) {
+    Class callCenterClass = NSClassFromString(@"TUCallCenter");
+    if (callCenterClass && [callCenterClass respondsToSelector:NSSelectorFromString(@"sharedInstance")]) {
+        id center = ((id (*)(id, SEL))objc_msgSend)(callCenterClass,
+                                                    NSSelectorFromString(@"sharedInstance"));
+        if (center) {
+            SEL incomingSelector = NSSelectorFromString(@"incomingCall");
+            if ([center respondsToSelector:incomingSelector] &&
+                ((id (*)(id, SEL))objc_msgSend)(center, incomingSelector) != nil) {
+                return YES;
+            }
+            SEL hasCalls = NSSelectorFromString(@"hasCurrentCalls");
+            if ([center respondsToSelector:hasCalls] &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(center, hasCalls)) {
+                return YES;
+            }
+        }
+    }
+    // Whatever draws the call, it does so in a window of its own: SpringBoard names it.
+    for (UIScene *sceneObject in [UIApplication sharedApplication].connectedScenes) {
+        if (![sceneObject isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        for (UIWindow *window in ((UIWindowScene *)sceneObject).windows) {
+            if (window.hidden) {
+                continue;
+            }
+            NSString *className = NSStringFromClass([window class]);
+            if ([className containsString:@"IncomingCall"] || [className containsString:@"CallAlert"]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 static void SLKeepDisplayAwake(NSTimeInterval seconds) {
     id backlight = SLBacklightController();
     SEL selector = NSSelectorFromString(@"preventIdleSleepForNumberOfSeconds:");
@@ -677,6 +719,10 @@ static CFAbsoluteTime SLLastSleepRequest(void) {
 /// the state and took SpringBoard into safe mode once, so the fade-out SpringBoard runs
 /// for itself from a lock source is asked first, and a raw state only after it.
 static void SLPutDisplayToSleep(void) {
+    if (SLDeviceIsInACall()) {
+        SLLog(@"[power] a call is going on, the display is left to it");
+        return;
+    }
     id backlight = SLBacklightController();
     BOOL known = NO;
     BOOL screenOn = SLReadBool(backlight, @"screenIsOn", &known);
@@ -727,6 +773,7 @@ static void SLPutDisplayToSleep(void) {
 - (void)raiseDarkCurtain;
 - (void)lowerDarkCurtain;
 - (void)endDarkGuard:(SLDeviceState)state;
+- (void)standDownForCallIfNeeded;
 @end
 
 @implementation SLBannerPresenter {
@@ -833,6 +880,7 @@ static void SLPutDisplayToSleep(void) {
             }
             [self followSleepUnderCard:state];
             [self guardDarkAfterCard:state];
+            [self standDownForCallIfNeeded];
         }];
 
         __weak typeof(self) weakSelf = self;
@@ -951,6 +999,14 @@ static void SLPutDisplayToSleep(void) {
                      forced:(BOOL)forced {
     if (!forced && !_enabled) {
         SLLog(@"[banner] skipped, disabled");
+        return;
+    }
+    // A call is the system's own screen to draw: a card over it hides the caller, and the
+    // card's own end would press the side button at a ringtone.
+    NSString *callKey = [bundleID lowercaseString] ?: @"";
+    if (!forced && (SLDeviceIsInACall() || [callKey containsString:@"incomingcall"] ||
+                    [callKey containsString:@"callservices"])) {
+        SLLog(@"[banner] skipped, a call is going on (%@)", bundleID);
         return;
     }
     BOOL fromSleep = NO;
@@ -1253,6 +1309,12 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     if (_sleepingUnderCard) {
         return;
     }
+    if (SLDeviceIsInACall()) {
+        SLLog(@"[banner] a call is going on, the card goes without touching the display");
+        [self removeCard];
+        [self lowerDarkCurtain];
+        return;
+    }
     SLLog(@"[banner] the delay is nearly over, sleeping the display before the card goes");
     _sleepingUnderCard = YES;
     _sleepingSince = CFAbsoluteTimeGetCurrent();
@@ -1334,6 +1396,25 @@ static BOOL SLSceneHasWindowClass(UIWindowScene *scene, NSArray<NSString *> *wan
     [_curtain removeFromSuperview];
     _curtain = nil;
     SLLog(@"[banner] the black sheet is taken down");
+}
+
+/// A call is ringing or being talked on: the card and the black sheet would cover the call
+/// screen, and the card's end would press the side button into the ringtone. Both go at
+/// once, and the display is left as the call wants it.
+- (void)standDownForCallIfNeeded {
+    if (!SLDeviceIsInACall()) {
+        return;
+    }
+    if (!_banner && !_curtain && _guardUntil <= 0.0 && !_sleepingUnderCard &&
+        !_presentedWhileAsleep) {
+        return;
+    }
+    SLLog(@"[banner] a call is going on, standing the card down");
+    _guardUntil = 0.0;
+    _sleepingUnderCard = NO;
+    _presentedWhileAsleep = NO;
+    [self removeCard];
+    [self lowerDarkCurtain];
 }
 
 /// Ends the watch once its seconds are over. A display still lit at that point has been lit
